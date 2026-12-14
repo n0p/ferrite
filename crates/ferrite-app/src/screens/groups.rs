@@ -976,7 +976,7 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             s.scope_dwell != 100
         }
         // Chapter 28b: M17's row shows the destination messages go to; DMR's the colour code and timeslot a
-        // channel works with (the per-channel table isn't built yet).
+        // channel works with (its own table entry when it has one, else the defaults).
         [3, 9] => {
             b.set(if s.m17_dst.is_empty() { b"No destination".as_slice() } else { s.m17_dst.as_bytes() });
             !s.m17_dst.is_empty()

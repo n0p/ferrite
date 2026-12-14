@@ -353,6 +353,43 @@ fn strip_off_while_broadcast() {
     r.expect_text("+112k");
 }
 
+/// DMR-1 (D27): the DMR card's options lead to the per-channel table; the sample channel 11 has an entry, OK
+/// edits it like the DmrSetup grid (knob saves at once, OK types the talkgroup), and the flash table holds it.
+#[test]
+fn dmr_channel_table_journey() {
+    let mut r = Radio::new();
+    r.run("menu 0 3; wait 200ms");
+    for _ in 0..9 {
+        r.press(Key::Down);
+    }
+    r.press(Key::Menu);
+    r.wait(200);
+    r.expect_screen("DMR");
+    r.run("hold OK; expect screen \"Options\"; press 4; expect screen \"DMR channels\"");
+    r.expect_text("defaults");
+    for _ in 0..5 {
+        r.press(Key::Down);
+    }
+    r.wait(200);
+    r.expect_text("CC 7").expect_text("TG 91");
+    r.press(Key::Menu);
+    r.wait(200);
+    r.expect_screen("DMR channels").expect_text("Colour code").expect_text("Talkgroup");
+    r.knob(1);
+    r.wait(200);
+    assert_eq!(r.sim.store().dmr_get(11), Some(ferrite_app::dmr::DmrChannel { num: 11, cc: 8, ts: 2, tg: 91 }));
+    r.press(Key::Down);
+    r.press(Key::Menu);
+    r.wait(200);
+    r.expect_screen("Text entry");
+    r.press(Key::Exit).press(Key::Exit);
+    r.type_("123");
+    r.press(Key::Menu);
+    r.wait(200);
+    r.expect_screen("DMR channels");
+    assert_eq!(r.sim.store().dmr_get(11), Some(ferrite_app::dmr::DmrChannel { num: 11, cc: 8, ts: 2, tg: 123 }));
+}
+
 /// HOME-15, HOME-15.1, HOME-15.3: \* on home mutes the active slot: its card says Muted, then Muted with the RX tag
 /// while its carrier is on (the fake radio still opens its squelch and moves its meter); \* again turns off (OFF
 /// on its card) and a third \* back on, heard as before. On the broadcast slot \* keeps the broadcast off the speaker.

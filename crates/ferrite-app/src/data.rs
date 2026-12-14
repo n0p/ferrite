@@ -580,6 +580,11 @@ pub enum Op {
     SatInfo(Option<ferrite_core::sat::wire::Info>),
     /// A satellite's choices kept by its catalogue number (the store's own, written 2 s after the last change).
     SatPrefs(u32, ferrite_core::sat::data::Prefs),
+    /// DMR-1: a channel's DMR settings (colour code, timeslot, talkgroup) in the table, or a channel's entry
+    /// removed (None: the radio's defaults apply).
+    DmrChannel(crate::dmr::DmrChannel),
+    /// DMR-1: the channel's entry removed from the table, back to the radio's defaults.
+    ClearDmrChannel(u16),
 }
 
 impl Op {
@@ -815,6 +820,11 @@ pub trait Data {
     }
     /// DEC-24: pager name i (0-15), read from flash when asked (no RAM).
     fn pager_name(&self, _i: u8) -> Option<crate::pager::PagerName> {
+        None
+    }
+    /// DMR-1: a channel's DMR settings (colour code, timeslot, talkgroup), read from the table when asked (no
+    /// RAM). None when the channel has no entry: the radio's defaults apply.
+    fn dmr_channel(&self, _num: u16) -> Option<crate::dmr::DmrChannel> {
         None
     }
     /// DEC-24.1: the name given to `capcode`, if any (the first of the pager names that has it).

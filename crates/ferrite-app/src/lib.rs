@@ -31,6 +31,7 @@ pub mod chan;
 pub mod chanscan;
 pub mod chfield;
 pub mod data;
+pub mod dmr;
 pub mod gpsdata;
 pub mod keys;
 pub mod lights;

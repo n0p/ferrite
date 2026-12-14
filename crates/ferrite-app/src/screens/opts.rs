@@ -207,10 +207,11 @@ const M17_OPTS: [Opt; 3] = [
     ("Write a message", Act::WriteSms(super::sms::M17_MODE), txt!("Queued as pending: nothing keys up")),
     ("Destination", Act::Open(Dest::Text(super::text::TextFor::M17Dst)), txt!("Who it goes to: a callsign, or @ALL")),
 ];
-const DMR_OPTS: [Opt; 3] = [
+const DMR_OPTS: [Opt; 4] = [
     ("Messages", Act::Open(Dest::DmrSms), txt!("Kept newest first; OK reads one, hold MENU writes one")),
     ("Write a message", Act::WriteSms(super::sms::DMR_MODE), txt!("Short data; nothing keys up yet")),
     ("DMR settings", Act::Open(Dest::DmrSetup), txt!("ID, colour code, timeslot, talkgroup")),
+    ("Channels", Act::Open(Dest::DmrChannels), txt!("Per-channel colour code, timeslot and talkgroup")),
 ];
 
 pub(crate) fn rows(of: Of) -> &'static [Opt] {

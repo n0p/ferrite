@@ -780,6 +780,7 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::M17(m) => m17_lines(cx, &m, d),
         Screen::Dmr(m) => dmr_lines(cx, &m, d),
         Screen::DmrSetup(s) => dmr_setup_lines(app, &s, d),
+        Screen::DmrChannels(s) => dmr_channels_lines(app, cx, &s, d),
         Screen::Sms(s) => sms_lines(app, cx, &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
@@ -1077,6 +1078,34 @@ fn dmr_setup_lines(app: &App, s: &screens::dmr::DmrSetup, d: &mut Desc) {
     kns(l, "row id cc ts tg", &[s.row.min(3) as u32, c.dmr_id, c.dmr_cc as u32, c.dmr_ts as u32, c.dmr_tg]);
 }
 
+/// DMR's per-channel table (chapter 28b, DMR-1; D27): `dmrch page="list" n=21 sel=0 num=0 entry=0` or
+/// `dmrch page="edit" num=11 row=0 cc=7 ts=2 tg=91 entry=1` — the list's selection and the selected channel's
+/// entry (or the editor's channel and values).
+fn dmr_channels_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::dmr::DmrChannels, d: &mut Desc) {
+    let n = cx.store.count();
+    let Some(l) = d.ln() else { return };
+    l.push(b"dmrch");
+    if s.page == screens::dmr::DmrChannels::LIST {
+        let cur = s.cur.shown(n, screens::lists::ROWS2C, &|_| true);
+        kq(l, "page", b"list");
+        kns(l, "n sel", &[n as u32, cur.sel as u32]);
+        if let Some(c) = cx.store.by_number(cur.sel) {
+            kn(l, "num", c.num as u32);
+            let e = cx.store.data().dmr_channel(c.num);
+            kn(l, "entry", e.is_some() as u32);
+            if let Some(e) = e {
+                kns(l, "cc ts tg", &[e.cc as u32, e.ts.clamp(1, 2) as u32, e.tg]);
+            }
+        }
+    } else {
+        kq(l, "page", b"edit");
+        kns(l, "num row", &[s.num as u32, s.row.min(2) as u32]);
+        let e = screens::dmr::channel_dmr(app, cx.store, s.num);
+        kns(l, "cc ts tg", &[e.cc as u32, e.ts as u32, e.tg]);
+        kn(l, "entry", cx.store.data().dmr_channel(s.num).is_some() as u32);
+    }
+}
+
 /// The short messages (chapter 28b, M17-1, DMR-1; C20, C21): `sms mode="M17" page="list" n=3 sel=1` and a `row`
 /// per message (its source and its text, a dot on one that waits to go); on a message `from`, `at`, `pending`,
 /// `cut` and its `text`; writing one, its `to` and the `text` written so far.
@@ -1107,7 +1136,7 @@ fn sms_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::sms::Sms, d: &
                 }
             }
             screens::sms::COMPOSE => {
-                kq(l, "to", s.destination(app).as_bytes());
+                kq(l, "to", s.destination(app, cx.store).as_bytes());
                 kq(l, "text", app.text.as_bytes());
             }
             _ => {}
@@ -1661,6 +1690,7 @@ pub fn id(s: Screen) -> &'static str {
         Screen::M17(_) => "M17",
         Screen::Dmr(_) => "Dmr",
         Screen::DmrSetup(_) => "DmrSetup",
+        Screen::DmrChannels(_) => "DmrChannels",
         Screen::Sms(_) => "Sms",
     }
 }

@@ -6,25 +6,30 @@
 //! area must never be touched.
 //!
 //! It holds the parts of layout 3 Ferrite uses (decision 333): the low part, from the layout header to the end of
-//! the packet mailbox, the high part, the event log and the scratch ring, and the SPI parts' slots in the boot
-//! screens region (decision 335: the logo and the terminal's templates), and the airline table (ACARS-6). The rest of the 4 MB reads erased and
-//! refuses writes (a link's raw write there fails in the simulator).
+//! the packet mailbox; FREE (the DMR channel table); the high part, the event log and the scratch ring; and the SPI
+//! parts' slots in the boot screens region (decision 335: the logo and the terminal's templates), and the airline
+//! table (ACARS-6). The rest of the 4 MB reads erased and refuses writes (a link's raw write there fails in the
+//! simulator).
 
 use crate::{Nor, NorError, Result, SECTOR};
-use ferrite_core::layout::{AIRLINES, EVENT_LOG, MAILBOX, SCRATCH_RING, SCREENS, SSTV, WRITABLE};
+use ferrite_core::layout::{AIRLINES, EVENT_LOG, FREE, MAILBOX, SCRATCH_RING, SCREENS, SSTV, WRITABLE};
 
 /// The low part: the chip from 0 to the end of the packet mailbox.
 pub const LOW: usize = MAILBOX.end as usize;
-/// The high part, after it in `mem`: the event log, then the scratch ring.
+/// Where FREE sits in `mem`, after the low part (the DMR channel table there is kept in the image).
+const FREE_AT: usize = LOW;
+/// The high part, after FREE in `mem`: the event log, then the scratch ring.
 pub const HIGH: core::ops::Range<u32> = EVENT_LOG.start..SCRATCH_RING.end;
+const HIGH_AT: usize = FREE_AT + (FREE.end - FREE.start) as usize;
 /// The SPI parts' slots in the boot screens region (`ferrite_core::part`), after the high part in `mem`.
 pub const PARTS: core::ops::Range<u32> = SCREENS.start..SCREENS.start + 0x1_0000;
+const PARTS_AT: usize = HIGH_AT + (HIGH.end - HIGH.start) as usize;
 /// The airline table (ACARS-6), after the parts' slots.
-const AIR_AT: usize = LOW + (HIGH.end - HIGH.start) as usize + (PARTS.end - PARTS.start) as usize;
+const AIR_AT: usize = PARTS_AT + (PARTS.end - PARTS.start) as usize;
 pub const SIZE: usize = AIR_AT + (AIRLINES.end - AIRLINES.start) as usize;
-/// What the simulator keeps between runs ([`SimFlash::image`]): the low part and the event log (not the scratch
-/// ring, empty whenever nothing is being written).
-pub const IMAGE_LEN: usize = LOW + (EVENT_LOG.end - EVENT_LOG.start) as usize;
+/// What the simulator keeps between runs ([`SimFlash::image`]): the low part, FREE, and the event log (not the
+/// scratch ring, empty whenever nothing is being written).
+pub const IMAGE_LEN: usize = LOW + (FREE.end - FREE.start) as usize + (EVENT_LOG.end - EVENT_LOG.start) as usize;
 /// The whole chip, for the erase counts.
 const CHIP: usize = 4 << 20;
 
@@ -55,8 +60,9 @@ impl SimFlash {
     pub fn place(addr: u32) -> Option<usize> {
         match addr {
             a if (a as usize) < LOW => Some(a as usize),
-            a if HIGH.contains(&a) => Some(LOW + (a - HIGH.start) as usize),
-            a if PARTS.contains(&a) => Some(LOW + (HIGH.end - HIGH.start) as usize + (a - PARTS.start) as usize),
+            a if FREE.contains(&a) => Some(FREE_AT + (a - FREE.start) as usize),
+            a if HIGH.contains(&a) => Some(HIGH_AT + (a - HIGH.start) as usize),
+            a if PARTS.contains(&a) => Some(PARTS_AT + (a - PARTS.start) as usize),
             a if AIRLINES.contains(&a) => Some(AIR_AT + (a - AIRLINES.start) as usize),
             _ => None,
         }
@@ -249,8 +255,15 @@ mod tests {
         let f = SimFlash::with_image(CHANNELS.start, &[0x42; 8]);
         let a = CHANNELS.start as usize;
         assert_eq!(&f.mem[a - 1..a + 9], &[0xFF, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0xFF]);
+        let f = SimFlash::with_image(FREE.start, &[0x42; 8]);
+        let a = SimFlash::at(FREE.start);
+        assert_eq!(&f.mem[a..a + 8], &[0x42; 8], "FREE lands after the low part");
+        let f = SimFlash::with_image(AIRLINES.end - 4, &[0; 16]);
+        let a = SimFlash::at(AIRLINES.end - 4);
+        assert_eq!(&f.mem[a..a + 4], &[0, 0, 0, 0], "past the last part: dropped");
         let f = SimFlash::with_image(LOW as u32 - 4, &[0; 16]);
-        assert_eq!(&f.mem[LOW - 4..LOW + 1], &[0, 0, 0, 0, 0xFF], "past the low part: dropped, the high part untouched");
+        assert_eq!(&f.mem[LOW - 4..LOW], &[0, 0, 0, 0]);
+        assert_eq!(&f.mem[FREE_AT..FREE_AT + 12], &[0xFF; 12], "past the low part: dropped, FREE untouched");
         assert!(SimFlash::default().mem.iter().all(|&b| b == 0xFF));
         let mut img = vec![0xFFu8; IMAGE_LEN];
         img[IMAGE_LEN - 1] = 7;
@@ -259,7 +272,26 @@ mod tests {
         assert!(SimFlash::from_image(&[0; 300]).mem.iter().all(|&b| b == 0xFF), "an image from another layout");
         let mut b = [0u8; 2];
         assert!(f.read(0x10_0000, &mut b).is_ok() && b == [0xFF; 2]);
-        assert!(f.start_erase(0x0D_0000).is_err() && f.start_program(0x0D_0000, &[0]).is_err());
+        assert!(f.start_erase(0x0B_0000).is_err() && f.start_program(0x0B_0000, &[0]).is_err());
+    }
+
+    /// FREE (the DMR table's region) is held by the simulator: writes and erases take, and the image keeps it.
+    #[test]
+    fn free_is_simulated() {
+        let mut f = SimFlash::new();
+        let a = FREE.start + 0x1234;
+        assert!(f.start_program(a, &[0x5A; 8]).is_ok());
+        let mut b = [0u8; 8];
+        assert!(f.read(a, &mut b).is_ok() && b == [0x5A; 8]);
+        assert_eq!(f.erases[(a / SECTOR) as usize], 0, "a program into erased bytes erases nothing");
+        f.start_erase(a - a % SECTOR).unwrap();
+        assert!(f.read(a, &mut b).is_ok() && b == [0xFF; 8]);
+        assert_eq!(f.erases[(a / SECTOR) as usize], 1);
+        f.start_program(FREE.start + 10, &[0x11, 0x22]).unwrap();
+        let img = f.image();
+        let mut g = SimFlash::from_image(&img);
+        let mut c = [0u8; 2];
+        assert!(g.read(FREE.start + 10, &mut c).is_ok() && c == [0x11, 0x22], "the image keeps FREE");
     }
 
     /// The power off: every call fails, nothing changes, until it is back on.

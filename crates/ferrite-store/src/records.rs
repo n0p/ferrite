@@ -457,53 +457,8 @@ pub fn dtmf_encode(m: &Dtmf) -> [u8; DTMF_LEN] {
 
 // ---- DMR channels ----
 
-/// DMR's channel record, ten bytes: the per-channel settings the digital modes need, one record per channel that
-/// works DMR.
-///
-/// Channel number, little-endian (2) · a byte with the colour code in bits 3:0 and the timeslot in bit 4 (clear
-/// TS1, set TS2), bits 7:5 reserved, zero · the talkgroup, 24 bits, little-endian (3) · three bytes reserved, zero
-/// · and the tenth byte reserved too, zero: the fields make nine, and the record is ten.
-pub const DMR_CH_LEN: usize = 10;
-
-/// The bit of the record's third byte that says TS2 (clear: TS1).
-pub const DMR_TS2: u8 = 1 << 4;
-/// A talkgroup's most: 24 bits.
-pub const DMR_TG_MAX: u32 = 0x00FF_FFFF;
-
-/// A DMR channel's settings, as its [`DMR_CH_LEN`]-byte record holds them (the radio's own ID is a setting, not
-/// this: [`ferrite_app::settings::Settings::dmr_id`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DmrChannel {
-    /// The channel number the record belongs to (a channel record's number, 0-3999).
-    pub num: u16,
-    /// Colour code, 0-15: the one every burst of the channel carries.
-    pub cc: u8,
-    /// Timeslot, 1 or 2 (any other value is stored as TS1).
-    pub ts: u8,
-    /// The talkgroup called, 24 bits.
-    pub tg: u32,
-}
-
-/// The record for `c`: the colour code's low four bits, the timeslot as bit 4 (set for TS2), the talkgroup's low
-/// 24 bits; every reserved bit and byte zero.
-pub fn dmr_ch_encode(c: &DmrChannel) -> [u8; DMR_CH_LEN] {
-    let mut b = [0u8; DMR_CH_LEN];
-    b[..2].copy_from_slice(&c.num.to_le_bytes());
-    b[2] = (c.cc & 0x0F) | if c.ts == 2 { DMR_TS2 } else { 0 };
-    b[3..6].copy_from_slice(&(c.tg & DMR_TG_MAX).to_le_bytes()[..3]);
-    b
-}
-
-/// The settings a record holds. Its reserved bits and bytes are not read: what a later firmware puts there changes
-/// nothing here.
-pub fn dmr_ch_decode(b: &[u8; DMR_CH_LEN]) -> DmrChannel {
-    DmrChannel {
-        num: u16::from_le_bytes([b[0], b[1]]),
-        cc: b[2] & 0x0F,
-        ts: if b[2] & DMR_TS2 != 0 { 2 } else { 1 },
-        tg: u32::from_le_bytes([b[3], b[4], b[5], 0]),
-    }
-}
+/// The ten-byte DMR channel record and its codec live in `ferrite_app::dmr` (the UI and the store share them).
+pub use ferrite_app::dmr::{dmr_ch_decode, dmr_ch_encode, DmrChannel, DMR_CH_LEN, DMR_CHANNELS, DMR_TG_MAX, DMR_TS2};
 
 #[cfg(test)]
 mod tests {

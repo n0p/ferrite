@@ -1376,6 +1376,9 @@ fn seed(store: &Store) {
             store.put_with_position(c, sample.position(c.num));
         }
     }
+    // DMR-1: one sample channel with a per-channel entry (Club repeater, CH 012): CC 7, TS2, TG 91; the others
+    // keep the defaults.
+    store.dmr_set(&ferrite_app::dmr::DmrChannel { num: 11, cc: 7, ts: 2, tg: 91 });
     for i in 0..sample.presets() {
         if let Some(p) = sample.preset(i) {
             store.add_preset(&p);

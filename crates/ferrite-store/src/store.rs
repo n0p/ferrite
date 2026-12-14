@@ -33,7 +33,7 @@ use ferrite_app::persist::{Persist, Sink, Source};
 use ferrite_app::settings::Settings;
 use ferrite_app::App;
 use ferrite_core::freq::{mhz, Freq10};
-use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, HEARD, LAYOUT_HEADER, LAYOUT_MOVING, MESSAGES, MIGRATE_MARK, PAGER_NAMES, PRESETS, SATELLITES, SETTINGS, TRIMS, V2_HEADER, WAYPOINTS, ZONES};
+use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, FREE as FREE_AREA, HEARD, LAYOUT_HEADER, LAYOUT_MOVING, MESSAGES, MIGRATE_MARK, PAGER_NAMES, PRESETS, SATELLITES, SETTINGS, TRIMS, V2_HEADER, WAYPOINTS, ZONES};
 use ferrite_core::txplan::Region;
 use ferrite_ui::text::Buf;
 
@@ -688,7 +688,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// skipped; never calibration, the SSB patch or the update area), then the header (a cut before it formats
     /// again next time). Stock's old codeplug, record and voice prompts are in the install's backup (decision 333).
     fn format(&self) -> Result {
-        for r in [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, EVENT_LOG] {
+        for r in [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, EVENT_LOG, FREE_AREA] {
             for s in r.step_by(SECTOR as usize) {
                 if !self.f.blank(s, SECTOR)? {
                     self.f.erase(s)?;
@@ -1268,6 +1268,68 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         b
     }
 
+    /// DMR-1: a channel's DMR settings from the table in FREE, None when the channel has no entry (the radio's
+    /// defaults apply), the index is past 4,031, the table's header doesn't check, or the entry's CRC doesn't.
+    pub fn dmr_get(&self, num: u16) -> Option<DmrChannel> {
+        if num >= DMR_CHANNELS || !self.ok() || !crate::dmr::header_valid(&self.f).ok()? {
+            return None;
+        }
+        let mut e = [0xFFu8; crate::dmr::DMR_ENTRY_LEN];
+        self.f.read(crate::dmr::dmr_entry_addr(num), &mut e).ok()?;
+        let c = crate::dmr::dmr_entry_decode(&e)?;
+        (c.num == num).then_some(c)
+    }
+
+    /// DMR-1: writes a channel's DMR settings to the table (creating its header on a blank table): programmed in
+    /// place when its entry is erased, else its 4 KB sector rewritten through the scratch ring (one erase). The
+    /// same entry again writes nothing.
+    pub fn dmr_set(&self, c: &DmrChannel) -> bool {
+        let ok = (|| -> Result {
+            if c.num >= DMR_CHANNELS || !self.ok() {
+                return Err(NorError);
+            }
+            let rec = crate::dmr::dmr_entry_encode(&c.clamped());
+            crate::dmr::ensure_header(&self.f)?;
+            let addr = crate::dmr::dmr_entry_addr(c.num);
+            let mut old = [0xFFu8; crate::dmr::DMR_ENTRY_LEN];
+            self.f.read(addr, &mut old)?;
+            if old == rec {
+                return Ok(());
+            }
+            self.put_rec(addr, &rec)
+        })()
+        .is_ok();
+        if ok {
+            self.bump();
+        }
+        ok
+    }
+
+    /// DMR-1: removes a channel's entry from the table (back to the radio's defaults). An absent entry or table
+    /// writes nothing.
+    pub fn dmr_clear(&self, num: u16) -> bool {
+        let ok = (|| -> Result {
+            if num >= DMR_CHANNELS || !self.ok() {
+                return Err(NorError);
+            }
+            if !crate::dmr::header_valid(&self.f)? {
+                return Ok(());
+            }
+            let addr = crate::dmr::dmr_entry_addr(num);
+            let mut old = [0xFFu8; crate::dmr::DMR_ENTRY_LEN];
+            self.f.read(addr, &mut old)?;
+            if old == [0xFFu8; crate::dmr::DMR_ENTRY_LEN] {
+                return Ok(());
+            }
+            self.clear(addr, crate::dmr::DMR_ENTRY_LEN as u32)
+        })()
+        .is_ok();
+        if ok {
+            self.bump();
+        }
+        ok
+    }
+
     fn read_zone(&self, z: ZoneId) -> Option<(Name, ZoneCfg)> {
         if z >= MAX_ZONES || !self.ok() {
             return None;
@@ -1705,7 +1767,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// zone as on a new radio.
     fn wipe(&self) -> Result {
         self.zones.set(0);
-        for r in [CHANNELS, ZONES, PRESETS, APRS, EVENT_LOG, TRIMS, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES] {
+        for r in [CHANNELS, ZONES, PRESETS, APRS, EVENT_LOG, TRIMS, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES, FREE_AREA] {
             for s in r.step_by(SECTOR as usize) {
                 if !self.f.blank(s, SECTOR)? {
                     self.f.erase_blanked(s)?;
@@ -1842,6 +1904,8 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::Dtmf(i, _) | Op::DtmfName(i, _) => i < DTMF_MEMS,
             Op::AcarsOwn(_) => true,
             Op::PagerName(i, _) => i < ferrite_app::pager::NAMES,
+            Op::DmrChannel(c) => c.num < DMR_CHANNELS,
+            Op::ClearDmrChannel(n) => n < DMR_CHANNELS,
             Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::MessagesReadFrom(_) | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal => true,
             Op::Quick(i, _) => (i as usize) < ferrite_app::words::QUICK,
             _ => return self.sat_accepts(op),
@@ -1920,6 +1984,20 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             // DEC-24: into the erased record by programming; a change or a clear rewrites the sector (one erase)
             Op::PagerName(i, None) => self.clear(pager_name_addr(i), PAGER_NAME_LEN as u32),
             Op::PagerName(i, Some(n)) => self.put_rec(pager_name_addr(i), &pager_name_encode(&n)),
+            Op::DmrChannel(c) => {
+                if self.dmr_set(&c) {
+                    Ok(())
+                } else {
+                    Err(NorError)
+                }
+            }
+            Op::ClearDmrChannel(n) => {
+                if self.dmr_clear(n) {
+                    Ok(())
+                } else {
+                    Err(NorError)
+                }
+            }
             Op::ReadAll => {
                 for i in 0..self.events.len() {
                     if let Some(seq) = self.events.seq(i) {
@@ -2758,6 +2836,9 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
             return None;
         }
         pager_name_decode(&b)
+    }
+    fn dmr_channel(&self, num: u16) -> Option<DmrChannel> {
+        self.dmr_get(num)
     }
     /// DEC-24.1: the capcodes alone first (4 bytes each), the one record that has it then.
     fn pager_name_of(&self, capcode: u32) -> Option<Buf<{ ferrite_app::pager::NAME_MAX }>> {

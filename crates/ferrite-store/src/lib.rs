@@ -21,6 +21,7 @@
 pub mod io;
 pub mod logs;
 pub mod members;
+pub mod dmr;
 pub mod records;
 pub mod restore;
 pub mod sats;

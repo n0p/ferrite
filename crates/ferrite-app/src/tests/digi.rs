@@ -11,6 +11,9 @@ use crate::term::cmd::Line;
 use crate::uistate;
 use ferrite_core::decoders::Callsign;
 use ferrite_core::msg::{DigiSmsPart, M17Live, RadioCmd, SmsEntry};
+use crate::data::{Data, Op};
+use crate::dmr::DmrChannel;
+use crate::sample::Sample;
 
 /// The readback's lines (LINK-19), as `ui` sends them.
 fn ui(t: &T) -> Vec<std::string::String> {
@@ -478,4 +481,236 @@ fn the_pages_are_named() {
     let s = DmrSetup { row: 200 };
     assert_eq!(s.name(), "DMR settings");
     assert_eq!(core::mem::size_of::<Sms>(), 12, "the SMS screen's state stays inside a Screen's 16 bytes");
+}
+
+/// The app on the sample store: real channels with defaults, and an in-RAM DMR table to edit and read back.
+struct D {
+    app: App,
+    s: Sample,
+    t: u32,
+    live: LiveAll,
+}
+
+impl D {
+    fn new() -> Self {
+        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        while app.pop_cmd().is_some() {}
+        D { app, s: Sample::new(), t: 1000, live: LiveAll::default() }
+    }
+
+    fn press(&mut self, k: Key, hold: u32) {
+        self.app.key_down(k, self.t, &self.s);
+        let end = self.t + hold;
+        while self.t < end {
+            self.t += 10;
+            self.app.tick(self.t, &self.live, &self.s);
+        }
+        self.app.key_up(k, self.t, &self.s);
+        self.t += 50;
+        self.app.tick(self.t, &self.live, &self.s);
+    }
+
+    fn tap(&mut self, k: Key) {
+        self.press(k, 100);
+    }
+
+    fn hold(&mut self, k: Key) {
+        self.press(k, 800);
+    }
+
+    fn wait(&mut self, ms: u32) {
+        let end = self.t + ms;
+        while self.t < end {
+            self.t += 100;
+            self.app.tick(self.t, &self.live, &self.s);
+        }
+    }
+
+    fn open(&mut self, d: Dest) {
+        self.app.open(d);
+        self.t += 50;
+        self.app.tick(self.t, &self.live, &self.s);
+    }
+
+    fn knob(&mut self, d: i8) {
+        self.app.knob(d, self.t, &self.s);
+    }
+
+    fn cmds(&mut self) -> Vec<RadioCmd> {
+        let mut v = Vec::new();
+        while let Some(c) = self.app.pop_cmd() {
+            v.push(c);
+        }
+        v
+    }
+
+    fn lines(&self) -> Vec<std::string::String> {
+        let mut l = Line::new();
+        let mut v = Vec::new();
+        let mut i = 0;
+        while uistate::line(&self.app, &self.s, &Device::default(), &self.live, i, &mut l) {
+            v.push(std::string::String::from_utf8_lossy(l.as_bytes()).into_owned());
+            i += 1;
+        }
+        v
+    }
+
+    fn texts(&mut self) -> Vec<std::string::String> {
+        let mut l = Line::new();
+        let mut v = Vec::new();
+        let mut i = 0;
+        while uistate::line_all(&mut self.app, &self.s, &Device::default(), &self.live, true, i, &mut l) {
+            v.push(std::string::String::from_utf8_lossy(l.as_bytes()).into_owned());
+            i += 1;
+        }
+        v
+    }
+}
+
+fn dch(num: u16, cc: u8, ts: u8, tg: u32) -> DmrChannel {
+    DmrChannel { num, cc, ts, tg }
+}
+
+/// DMR-1 (D27, chapter 28b): hold MENU on the DMR card, its Channels row opens the per-channel table: the list
+/// shows the stored channels with their entry or "defaults"; OK edits CC, TS and TG in the DmrSetup pattern —
+/// knob changes saved at once, OK types the talkgroup, # resets a cell — and BACK returns to the list.
+#[test]
+fn dmr_channels_journey() {
+    // An entry on sample channel 11 (the sixth channel by number: 0,1,2,3,9,11,...): the rest have defaults.
+    let mut h = D::new();
+    assert!(h.s.request(Op::DmrChannel(dch(11, 7, 2, 91))));
+    h.open(Dest::Dmr);
+    h.hold(Key::Menu);
+    assert_eq!(h.app.screen().name(), "Options");
+    h.tap(Key::Digit(4)); // Channels
+    h.wait(100);
+    assert_eq!(h.app.screen().name(), "DMR channels");
+    let v = h.lines();
+    let l = line_starting(&v, "dmrch ");
+    assert!(l.contains("page=\"list\"") && l.contains("n=21") && l.contains("num=0") && l.contains("entry=0"), "{l}");
+    // The row for channel 0 says defaults (checked through the screen's drawn text below); move to channel 11.
+    for _ in 0..5 {
+        h.tap(Key::Down);
+    }
+    let v = h.lines();
+    let l = line_starting(&v, "dmrch ");
+    assert!(l.contains("sel=5") && l.contains("num=11") && l.contains("entry=1") && l.contains("cc=7") && l.contains("ts=2") && l.contains("tg=91"), "{l}");
+    // OK opens the channel's editor on the colour code cell.
+    h.tap(Key::Menu);
+    h.wait(100);
+    let v = h.lines();
+    let l = line_starting(&v, "dmrch ");
+    assert!(l.contains("page=\"edit\"") && l.contains("num=11") && l.contains("row=0") && l.contains("cc=7"), "{l}");
+    // Knob: CC 7 -> 8, saved at once.
+    h.knob(1);
+    assert_eq!(h.s.dmr_channel(11), Some(dch(11, 8, 2, 91)));
+    // ▶ Timeslot, knob round: TS 2 -> 1, saved.
+    h.tap(Key::Right);
+    let v = h.lines();
+    assert!(line_starting(&v, "dmrch ").contains("row=1"), "{v:#?}");
+    h.knob(1);
+    assert_eq!(h.s.dmr_channel(11), Some(dch(11, 8, 1, 91)));
+    // ▼ Talkgroup; OK types it (digits only).
+    h.tap(Key::Down);
+    assert!(line_starting(&h.lines(), "dmrch ").contains("row=2"));
+    h.tap(Key::Menu);
+    h.wait(100);
+    assert_eq!(h.app.screen().name(), "Text entry");
+    while !h.app.text.is_empty() {
+        h.tap(Key::Exit);
+    }
+    for d in b"4242" {
+        h.tap(Key::Digit(d - b'0'));
+    }
+    h.tap(Key::Menu);
+    h.wait(100);
+    assert_eq!(h.app.screen().name(), "DMR channels");
+    assert_eq!(h.s.dmr_channel(11), Some(dch(11, 8, 1, 4242)));
+    let v = h.lines();
+    assert!(line_starting(&v, "dmrch ").contains("tg=4242"), "{v:#?}");
+    // # puts the talkgroup back to the radio's default (1), saved; BACK returns to the list.
+    h.tap(Key::Hash);
+    assert_eq!(h.s.dmr_channel(11), Some(dch(11, 8, 1, 1)));
+    h.tap(Key::Exit);
+    h.wait(50);
+    assert!(line_starting(&h.lines(), "dmrch ").contains("page=\"list\""));
+    // The drawn list says defaults for a channel without an entry.
+    h.open(Dest::DmrChannels);
+    h.wait(100);
+    let t = h.texts();
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("defaults")), "{t:#?}");
+}
+
+/// DMR-1: a DMR short message sends the active channel's table entry (CC, TS, TG) in `DigiCfg`; a channel without
+/// an entry (or a VFO) sends the radio's defaults. The compose destination and the card's defaults show the same
+/// channel values.
+#[test]
+fn dmr_send_uses_the_channels_table_entry() {
+    let mut h = D::new();
+    h.app.radio.tx_built = true;
+    h.app.set.dmr_id = 1_234_567;
+    h.app.set.dmr_cc = 3;
+    h.app.set.dmr_ts = 1;
+    h.app.set.dmr_tg = 999;
+    // Active slot A on sample channel 0, with a table entry.
+    h.app.set_channel(0, 0, 0, &h.s);
+    assert_eq!(h.app.slot(0).ch.map(|c| c.num), Some(0));
+    assert!(h.s.request(Op::DmrChannel(dch(0, 7, 2, 4242))));
+
+    // The card's before-a-burst values and foot come from the channel's entry.
+    h.open(Dest::Dmr);
+    h.wait(100);
+    let t = h.texts();
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("this channel")), "card foot: {t:#?}");
+    let _ = h.cmds();
+
+    // Compose: the destination is the channel's talkgroup.
+    h.app.screen = Screen::Sms(Sms { mode: SmsEntry::DMR, page: COMPOSE, ..Sms::list(SmsEntry::DMR) });
+    h.app.text.clear();
+    h.wait(100);
+    assert!(line_starting(&h.lines(), "sms ").contains("to=\"TG 4242\""));
+    h.tap(Key::Hash);
+    h.tap(Key::Hash);
+    h.tap(Key::Digit(1));
+    h.cmds();
+    h.tap(Key::Menu);
+    h.wait(100);
+    let cmds = h.cmds();
+    let cfg = |what: u8| -> u64 {
+        cmds.iter()
+            .find_map(|c| match c {
+                RadioCmd::DigiCfg(x) if x.what == what => Some(x.value()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no DigiCfg {what} in {cmds:?}"))
+    };
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_TG), 4242, "the channel's TG");
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_CC_TS), 7 | (2 << 4), "the channel's CC and TS");
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_ID), 1_234_567, "the radio's ID");
+    assert!(cmds.iter().any(|c| matches!(c, RadioCmd::DigiSend(m) if *m == SmsEntry::DMR)));
+
+    // Active slot on sample channel 1, which has no entry: the radio's defaults go out.
+    h.app.set_channel(0, 0, 1, &h.s);
+    assert_eq!(h.app.slot(0).ch.map(|c| c.num), Some(1));
+    h.app.screen = Screen::Sms(Sms { mode: SmsEntry::DMR, page: COMPOSE, ..Sms::list(SmsEntry::DMR) });
+    h.app.text.clear();
+    h.wait(100);
+    assert!(line_starting(&h.lines(), "sms ").contains("to=\"TG 999\""));
+    h.tap(Key::Hash);
+    h.tap(Key::Hash);
+    h.tap(Key::Digit(1));
+    h.cmds();
+    h.tap(Key::Menu);
+    h.wait(100);
+    let cmds = h.cmds();
+    let cfg = |what: u8| -> u64 {
+        cmds.iter()
+            .find_map(|c| match c {
+                RadioCmd::DigiCfg(x) if x.what == what => Some(x.value()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no DigiCfg {what} in {cmds:?}"))
+    };
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_TG), 999, "the default TG");
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_CC_TS), 3 | (1 << 4), "the default CC and TS");
 }

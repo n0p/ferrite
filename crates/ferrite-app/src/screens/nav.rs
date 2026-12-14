@@ -206,6 +206,8 @@ pub enum Dest {
     FinishUpdate,
     /// D26: DMR's settings (ID, colour code, timeslot, talkgroup; chapter 28b).
     DmrSetup,
+    /// D27: DMR's per-channel table (each channel's colour code, timeslot and talkgroup; chapter 28b, DMR-1).
+    DmrChannels,
 }
 
 // By hand: `mix_variants!`'s match of every variant built a jump table (+60 B); only five carry fields, and a
@@ -311,6 +313,7 @@ impl Dest {
             Mailbox => ("Mailbox", "38", "D24"),
             FinishUpdate => ("Finish the update", "30", "D25"),
             DmrSetup => ("DMR settings", "28b", "D26"),
+            DmrChannels => ("DMR channels", "28b", "D27"),
         }
     }
 
@@ -351,7 +354,7 @@ impl Dest {
 }
 
 /// Every destination once (groups and lists by one example each), for tests and the screen inventory.
-pub const ALL: [Dest; 79] = {
+pub const ALL: [Dest; 80] = {
     use Dest::*;
     [
         Entry(1), ChannelEdit, Value(Item::Squelch), Tones, Text(super::text::TextFor::Callsign), PositionEntry, SaveChannel, AddRepeater, RangePreset,
@@ -364,7 +367,7 @@ pub const ALL: [Dest; 79] = {
         Group(1), Sub(4, 2), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, Acars, AprsTraffic, SmartBeacon,
         // Chapter 28b's digital modes, at the end so every screen before them keeps its place in the jump list (and
         // its golden).
-        M17, Dmr, M17Sms, DmrSms, DmrSetup,
+        M17, Dmr, M17Sms, DmrSms, DmrSetup, DmrChannels,
     ]
 };
 
@@ -544,6 +547,7 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
             Screen::Sms(super::sms::Sms::list(ferrite_core::msg::SmsEntry::DMR))
         }
         Dest::DmrSetup => Screen::DmrSetup(super::dmr::DmrSetup { row: 0 }),
+        Dest::DmrChannels => Screen::DmrChannels(super::dmr::DmrChannels::new()),
         Dest::Alert => Screen::Alert(super::alert::Alert { silenced: false }),
         // Every destination has its own screen now; a new one shows the placeholder until it is built.
         #[allow(unreachable_patterns)]

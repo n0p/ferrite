@@ -203,6 +203,8 @@ pub enum Screen {
     /// DMR (chapter 28b, MENU 0 3 10): the last burst's card, and its settings page.
     Dmr(dmr::Dmr),
     DmrSetup(dmr::DmrSetup),
+    /// DMR's per-channel table (chapter 28b, DMR-1): the channel list and its CC/TS/TG editor.
+    DmrChannels(dmr::DmrChannels),
     /// The short messages kept for either digital mode (C20, C21): the list, one read, one written.
     Sms(sms::Sms),
 }
@@ -273,6 +275,7 @@ macro_rules! each {
             Screen::M17($s) => $e,
             Screen::Dmr($s) => $e,
             Screen::DmrSetup($s) => $e,
+            Screen::DmrChannels($s) => $e,
             Screen::Sms($s) => $e,
         }
     };

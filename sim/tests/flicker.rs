@@ -307,6 +307,8 @@ const BUDGET: &[(&str, u64)] = &[
     // M17-1, DMR-1: the DMR defaults editor; each knob turn redraws the grid and its foot (146,996 px measured
     // Dec 14, 2026, in line with A5 Value editor)
     ("D26 DMR settings", 184000),
+    // DMR-1: the DMR per-channel table (D27): the list's rows as the selection moves.
+    ("D27 DMR channels", 60000),
     ("D3 Settings group #2", 88000),
     ("D3 Settings list #2", 77000), // Nov 10, 2026: the menus' rows 25 px from 22 (14 px text), each row 14 % more
     ("A5 Value editor #2", 70000),

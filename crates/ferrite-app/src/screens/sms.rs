@@ -79,12 +79,12 @@ impl Sms {
         if mode == SmsEntry::DMR { "DMR" } else { "M17" }
     }
 
-    /// The destination a message written here goes to, as the settings have it: M17's default destination (empty:
-    /// none set), or DMR's talkgroup.
-    pub(crate) fn destination(self, app: &App) -> Buf<16> {
+    /// The destination a message written here goes to, as the settings or the active channel's table entry have
+    /// it: M17's default destination (empty: none set), or DMR's talkgroup.
+    pub(crate) fn destination(self, app: &App, store: &impl ChannelStore) -> Buf<16> {
         let mut b = Buf::<16>::new();
         if self.mode == SmsEntry::DMR {
-            let _ = uwrite!(b, "TG {}", app.set.dmr_tg);
+            let _ = uwrite!(b, "TG {}", super::dmr::active_dmr(app, store).tg);
         } else {
             b.push(app.set.m17_dst.as_bytes());
         }
@@ -150,7 +150,7 @@ impl Sms {
     /// **pending** until it goes out), then its mode's settings ([`RadioCmd::DigiCfg`]), the transmit plan and
     /// [`RadioCmd::DigiSend`]. A receive-only build says so plainly and sends nothing; nothing written or no
     /// destination is refused and said so.
-    fn send(self, app: &mut App) -> Screen {
+    fn send(self, app: &mut App, store: &impl ChannelStore) -> Screen {
         let mode = self.mode;
         let t = app.text.as_bytes();
         if t.is_empty() {
@@ -190,12 +190,14 @@ impl Sms {
             app.toast_t(b"No TX", txt!("no TX in this build"));
             return Screen::Sms(Sms { page: LIST, n: 0, cur: Cursor::default(), case: 0, key: 0, taps: 0, at: 0, ..self });
         }
-        // The mode's settings, just before the send: DMR ID, talkgroup and colour code/timeslot; M17 source and
-        // destination. The source callsign falls back to N0CALL when none is set or it isn't an M17 address.
+        // The mode's settings, just before the send: DMR ID, talkgroup and colour code/timeslot (the active
+        // channel's table entry when it has one, else the radio's defaults); M17 source and destination. The source
+        // callsign falls back to N0CALL when none is set or it isn't an M17 address.
         if mode == SmsEntry::DMR {
+            let d = super::dmr::active_dmr(app, store);
             app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_ID, app.set.dmr_id as u64)));
-            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_TG, app.set.dmr_tg as u64)));
-            let cc_ts = (app.set.dmr_cc.min(15) as u64) | ((app.set.dmr_ts.clamp(1, 2) as u64) << 4);
+            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_TG, d.tg as u64)));
+            let cc_ts = (d.cc.min(15) as u64) | ((d.ts.clamp(1, 2) as u64) << 4);
             app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_CC_TS, cc_ts)));
         } else {
             let src = core::str::from_utf8(app.set.callsign.as_bytes()).ok().and_then(m17_address);
@@ -335,10 +337,11 @@ impl Sms {
         }
     }
 
-    /// Writing one: the destination (the settings'), the text, its count, and the keypad's rules.
-    fn render_compose(self, app: &mut App, lcd: &mut impl Panel, _: &Cx<impl ChannelStore>) {
+    /// Writing one: the destination (the settings' or the active channel's), the text, its count, and the keypad's
+    /// rules.
+    fn render_compose(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         app.page(lcd, (self.mode, COMPOSE));
-        let dest = self.destination(app);
+        let dest = self.destination(app, cx.store);
         let (dtext, dcol): (&[u8], u16) = if dest.is_empty() {
             (b"None: set it in the options", AMBER)
         } else {
@@ -459,7 +462,7 @@ impl View for Sms {
                 return;
             }
             (COMPOSE, Key::Menu, Short) => {
-                app.screen = self.send(app);
+                app.screen = self.send(app, store);
                 return;
             }
             (_, Key::Exit, Short) => return app.back(),
