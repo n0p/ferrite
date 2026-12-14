@@ -51,7 +51,7 @@ use embassy_time::{Instant, Timer};
 use ferrite_core::freq::{self, mhz, Freq10};
 #[cfg(feature = "bench")]
 use ferrite_core::msg::{bk_write_refused, DebugAns, DebugReq};
-use ferrite_core::msg::{BroadcastCmd, LiveAll, ModeLive, Param, RadioCmd, SameDecoded, SiOpts, SLOTS};
+use ferrite_core::msg::{BroadcastCmd, DigiSmsPart, LiveAll, ModeLive, Param, RadioCmd, SameDecoded, SiOpts, SmsAsm, SmsEntry, SLOTS};
 use ferrite_core::chipown::{Act, Owners, Use};
 use ferrite_core::same_rx::{Assembler, Repeats, Step};
 #[cfg(feature = "bench")]
@@ -79,6 +79,7 @@ use ferrite_core::{
 mod cmd;
 #[cfg(feature = "bench")]
 mod debug;
+mod digi;
 #[cfg(feature = "bench-extra")]
 mod fskbench;
 #[cfg(feature = "bench")]
@@ -275,6 +276,9 @@ struct Radio {
     shadow: [shadow::Shadow; 2],
     chips: u8,
     live: LiveAll,
+    /// M17-1, DMR-1: the short message the SMS screen's parts are building, part 0 starting one (a command is 8
+    /// bytes, so a message comes a few characters at a time). It goes to [`LiveAll::digi`]'s ring as pending.
+    sms_asm: SmsAsm,
     save: RxSleep,
     path: Path,
     /// The path machine muted the receiver (around a relay move or while keyed): the squelch doesn't open the
@@ -618,6 +622,12 @@ fn now_ms() -> u64 {
     Instant::now().as_millis()
 }
 
+/// Seconds since power-on, wrapping: what the digital modes' snapshot keeps as its times (M17Live::at,
+/// [`SmsEntry::at`], 18 h a turn).
+fn now_s() -> u16 {
+    (now_ms() / 1000) as u16
+}
+
 /// Bring-up log: a tag and a number, as plain bytes (no formatter: this task stays in the fast flash). Only bench
 /// builds have the cable log (`cable-log`); the others drop the call here, not after formatting the line.
 #[inline(always)]
@@ -935,6 +945,7 @@ pub async fn task() {
         shadow: Default::default(),
         chips: 0,
         live: LiveAll::default(),
+        sms_asm: SmsAsm::default(),
         save: RxSleep::new(DEFAULT_SAVE, now_ms()),
         temp: (None, None),
         lease: ferrite_core::lease::Lease::new(),
@@ -1200,6 +1211,7 @@ pub async fn task() {
                 continue;
             }
         }
+        r.digi(); // M17-1, DMR-1: the decoders' findings and the SMS screen's parts, before the snapshot
         r.publish();
         // TONE-8.1: a PTT over's end tone on the speaker once a tick has the receivers back and the UI the unkey
         #[cfg(feature = "tx")]

@@ -284,6 +284,9 @@ impl Radio {
                 }
             }
             RadioCmd::Squelch(l) => self.param(self.active, Param::Squelch, l as i32),
+            // M17-1, DMR-1: a part of the message the SMS screen writes; the whole of it goes to the ring when its
+            // last part is in (`digi`). No transmission exists yet, so nothing is keyed.
+            RadioCmd::DigiSms(p) => self.digi_sms(&p, now_s()),
             RadioCmd::BcastSlot(s) => self.bcast_slot = s,
             RadioCmd::HfSeek { up } => self.hf_seek(up),
             RadioCmd::SiOpts(o) => {

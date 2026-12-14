@@ -363,9 +363,17 @@ pub static CAPTURE_MAX_MS: AtomicU32 = AtomicU32::new(0);
 /// feeds ADC1 then takes the BK4829's data route instead of the voice one, and its REG_2B/REG_43 the data set-up
 /// (`Radio::data_af`). Set by this task, the slot's owner (DEC-18).
 pub static DATA_RX: AtomicBool = AtomicBool::new(false);
+/// M17-1, DMR-1: what the 4FSK decoders last found, to the Radio task (four deep: a burst every 30 ms at the
+/// most, and the Radio task drains them each pass). The findings' types are `Msg`'s, so the logic and the
+/// simulator can use them without an executor.
+pub static DIGI_RX: Channel<M, ferrite_core::msg::DigiFound, 4> = Channel::new();
+/// M17-1, DMR-1: the parts of a short message the SMS screen wrote, from the UI task to the Radio task, which
+/// puts it in its ring as pending (no transmission exists yet). Eight parts hold one message and a half; the UI
+/// task sends one message's parts in the pass it takes OK.
+pub static DIGI_SMS: Channel<M, ferrite_core::msg::DigiSmsPart, 8> = Channel::new();
 /// The 4FSK decoders' findings since power-on: frames and bursts, and the text messages among them. The M17 and
-/// DMR screens that will show them (their callsigns, colour codes, talkgroups and messages) are out of scope here;
-/// these count what reached the slot so the bench's readback can say the chain runs.
+/// DMR screens show the last of each from [`ferrite_core::msg::LiveAll::digi`]; these count what reached the slot
+/// so the bench's readback can say the chain runs.
 pub static M17_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static DMR_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static MESSAGES: AtomicU32 = AtomicU32::new(0);
@@ -460,23 +468,26 @@ fn acars_found(b: &[u8]) {
     }
 }
 
-/// M17-1: a frame heard, counted (with the messages among them) for the readback. The mode's screen, which will
-/// show its callsigns, its frame number and its text, is out of scope here.
+/// M17-1: a frame heard, counted (with the messages among them) for the readback; the frame itself goes to the
+/// Radio task, whose snapshot carries its callsigns, its kind and its text to the M17 screen.
 #[inline(never)]
 fn m17_found(f: &ferrite_core::decoders::M17Frame) {
     M17_FRAMES.fetch_add(1, Relaxed);
     if !f.sms.is_empty() {
         MESSAGES.fetch_add(1, Relaxed);
     }
+    // A full queue drops it: the screen then keeps the frame before, and the count above still says it came.
+    let _ = DIGI_RX.try_send(ferrite_core::msg::DigiFound::M17(*f));
 }
 
-/// DMR-1: a burst heard, counted the same way.
+/// DMR-1: a burst heard, counted the same way, and handed over the same.
 #[inline(never)]
 fn dmr_found(f: &ferrite_core::decoders::DmrFrame) {
     DMR_FRAMES.fetch_add(1, Relaxed);
     if matches!(f.data, ferrite_core::decoders::DmrData::Sms { text, .. } if !text.is_empty()) {
         MESSAGES.fetch_add(1, Relaxed);
     }
+    let _ = DIGI_RX.try_send(ferrite_core::msg::DigiFound::Dmr(*f));
 }
 
 /// SSTV-2: the decoder's news to the UI task; a row into the ring first. A full queue drops it (the picture keeps

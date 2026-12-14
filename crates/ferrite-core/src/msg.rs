@@ -236,6 +236,28 @@ pub enum RadioCmd {
     /// the other chip asleep; watch, scans and the other decoders paused. Again with another frequency retunes; 0
     /// leaves, and everything resumes.
     AcarsRx(Freq10),
+    /// M17-1, DMR-1: a short message written on the SMS screen, a part at a time (a command is 8 bytes): part 0
+    /// starts one, its first byte the message's length and four characters after it; each later part five
+    /// characters. The UI task hands the parts to the Radio task's ring ([`LiveAll::digi`]) as
+    /// [`SmsEntry::PENDING`]: no transmission exists yet, so the message waits there and nothing keys up.
+    DigiSms(DigiSmsPart),
+}
+
+/// [`RadioCmd::DigiSms`]'s part: what the SMS screen writes into the ring, a few characters a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DigiSmsPart {
+    /// 0 starts a message (its length in `b[0]`, four characters at `b[1..]`); 1, 2, ... continue it, five
+    /// characters at `b[..]`.
+    pub part: u8,
+    /// [`SmsEntry::M17`] or [`SmsEntry::DMR`].
+    pub mode: u8,
+    pub b: [u8; 5],
+}
+
+impl DigiSmsPart {
+    /// The characters a part carries.
+    pub const FIRST: usize = 4;
+    pub const REST: usize = 5;
 }
 
 /// [`RadioCmd::SatRx`]: satellite mode on with nothing tuned (no pass open yet).
@@ -448,6 +470,378 @@ pub struct LiveAll {
     /// position, 0 for none (so the default is none); the UI answers with [`RadioCmd::ScanEntry`]. Read it with
     /// [`LiveAll::wanted`].
     pub want: u16,
+    /// M17-1, DMR-1: what the two 4FSK decoders last found and the short messages kept for the screens. The
+    /// Radio task owns it; the UI reads it, so the cards and lists need nothing from [`Device`] (the Console link)
+    /// and the App grows by no byte.
+    pub digi: DigiLive,
+}
+
+/// M17-1, DMR-1: the digital modes' state for their screens: the last finding of each and the short messages
+/// kept in RAM (spec `gui-store-spec.md` §4's second way: in the snapshot, not in `Device`).
+///
+/// 476 bytes: the two findings at 28 and 24, and the ring's eight entries of 52 with its two bytes of count. It
+/// travels in [`LiveAll`] (the Radio task's, the watch's two, and the UI task's own and its log's), so about 2.4 KB
+/// of RAM in all; the entries' text is 32 bytes, an M17 message longer than that kept cut and said so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigiLive {
+    pub m17: M17Live,
+    pub dmr: DmrLive,
+    pub sms: SmsRing,
+}
+
+impl DigiLive {
+    /// One finding from the decoders (M17-1, DMR-1): its mode's last one, and the text message it carried, if
+    /// any, into the ring. `at`: seconds since power-on, wrapping.
+    ///
+    /// Field by field, from the frame:
+    /// - M17: `frames` counts up (saturating); `kind` is its sync's ([`M17_KINDS`]' index); `flags` this frame's
+    ///   ([`M17Live::STREAM`], [`M17Live::ENCRYPTED`], [`M17Live::SMS`]); `src` and `dst` its callsigns;
+    ///   `confidence` the mean of its soft bits; `number` its stream number (0 for the other kinds, which carry
+    ///   none); `at` when it came. A message it carried goes to the ring with its source as `from`.
+    /// - DMR: `bursts` counts up (saturating); `cc` and `slot` its colour code and TDMA channel; `kind` what it
+    ///   carried ([`DMR_KINDS`]' index); `tg` and `src` a control block's target and caller, or a short message's
+    ///   destination and sender (0 for voice, and for the data bursts this receiver doesn't read); `confidence`
+    ///   and `fixed` the mean of its soft bits and the bits its codes put right; `at` when it came. A short
+    ///   message goes to the ring with its sender as `id`.
+    pub fn found(&mut self, f: &DigiFound, at: u16) {
+        use crate::decoders::{DmrData, M17Kind};
+        match f {
+            DigiFound::M17(f) => {
+                let l = &mut self.m17;
+                l.frames = l.frames.saturating_add(1);
+                l.kind = match f.kind {
+                    M17Kind::Lsf => 0,
+                    M17Kind::Stream => 1,
+                    M17Kind::Packet => 2,
+                    M17Kind::Bert => 3,
+                };
+                l.flags = if f.stream { M17Live::STREAM } else { 0 }
+                    | if f.encrypted { M17Live::ENCRYPTED } else { 0 }
+                    | if f.sms.is_empty() { 0 } else { M17Live::SMS };
+                (l.src, l.dst) = (f.src, f.dst);
+                l.confidence = f.confidence;
+                l.number = if f.kind == M17Kind::Stream { f.number } else { 0 };
+                l.at = at;
+                if let Some(e) = SmsEntry::of_m17(f, at) {
+                    self.sms.push(e);
+                }
+            }
+            DigiFound::Dmr(f) => {
+                let l = &mut self.dmr;
+                l.bursts = l.bursts.saturating_add(1);
+                (l.cc, l.slot, l.confidence, l.fixed) = (f.cc, f.slot, f.confidence, f.fixed);
+                l.at = at;
+                let (kind, tg, src) = match f.data {
+                    DmrData::Csbk { target, source, .. } => (0, target, source),
+                    DmrData::Sms { dest, source, .. } => (1, dest, source),
+                    DmrData::Voice => (2, 0, 0),
+                    DmrData::Other(_) => (3, 0, 0),
+                };
+                (l.kind, l.tg, l.src) = (kind, tg, src);
+                if let Some(e) = SmsEntry::of_dmr(f, at) {
+                    self.sms.push(e);
+                }
+            }
+        }
+    }
+}
+
+/// The M17 decoder's last finding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct M17Live {
+    /// Frames heard since power-on, saturating.
+    pub frames: u16,
+    /// [`M17_KINDS`]' index: 0 the link set-up, 1 a stream, 2 a packet, 3 a BERT frame.
+    pub kind: u8,
+    /// [`M17Live::STREAM`], [`M17Live::ENCRYPTED`], [`M17Live::SMS`].
+    pub flags: u8,
+    pub src: crate::decoders::Callsign,
+    pub dst: crate::decoders::Callsign,
+    /// The mean confidence of its soft bits, 0 (a coin toss each) to 255.
+    pub confidence: u8,
+    /// A stream frame's number; 0 otherwise.
+    pub number: u16,
+    /// Seconds since power-on when it was heard (wrapping), for "4 s ago"; 0 before the first.
+    pub at: u16,
+}
+
+impl M17Live {
+    /// The frame was stream mode (else packet mode).
+    pub const STREAM: u8 = 1;
+    /// The TYPE field named encryption.
+    pub const ENCRYPTED: u8 = 2;
+    /// The frame carried a text message (it went to the ring).
+    pub const SMS: u8 = 4;
+
+    /// The kind's name, as the card and the readback show it.
+    pub fn kind_name(&self) -> &'static str {
+        M17_KINDS[self.kind as usize % M17_KINDS.len()]
+    }
+}
+
+/// [`M17Live::kind`]'s names.
+pub const M17_KINDS: [&str; 4] = ["LSF", "stream", "packet", "BERT"];
+
+/// The DMR decoder's last burst.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmrLive {
+    /// Bursts heard since power-on, saturating.
+    pub bursts: u16,
+    /// The colour code, 0-15.
+    pub cc: u8,
+    /// The TDMA channel its CACH named (1 or 2); 0 for a mobile station's burst, which has no CACH.
+    pub slot: u8,
+    /// [`DMR_KINDS`]' index: 0 a control block, 1 a short message, 2 voice, 3 another data burst.
+    pub kind: u8,
+    /// The mean confidence of its soft bits, 0-255.
+    pub confidence: u8,
+    /// Bits the codes put right.
+    pub fixed: u8,
+    /// The target: the talkgroup of a group call, or the contact called.
+    pub tg: u32,
+    /// The source subscriber ID.
+    pub src: u32,
+    /// Seconds since power-on when it was heard (wrapping); 0 before the first.
+    pub at: u16,
+}
+
+/// [`DmrLive::kind`]'s names.
+pub const DMR_KINDS: [&str; 4] = ["CSBK", "SMS", "voice", "data"];
+
+/// How many short messages the ring keeps (spec §2: "la lista de 8").
+pub const SMS_RING: usize = 8;
+/// The bytes of text an entry keeps: an M17 packet's message can be longer, and is kept cut ([`SmsEntry`]'s
+/// [`SmsEntry::CUT`]).
+pub const SMS_TEXT: usize = 32;
+
+/// One short message kept for the screens: what came in on M17 or DMR, or what was written here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmsEntry {
+    /// The mode: [`SmsEntry::M17`] or [`SmsEntry::DMR`].
+    pub mode: u8,
+    /// [`SmsEntry::PENDING`] (written here, no transmission exists yet) and [`SmsEntry::CUT`].
+    pub flags: u8,
+    /// Seconds since power-on when it came or was written (wrapping).
+    pub at: u16,
+    /// The text's length, up to [`SMS_TEXT`].
+    pub len: u8,
+    /// DMR's source subscriber ID, 24 bits; 0 for M17.
+    pub id: u32,
+    /// M17's source callsign; empty for DMR, or for a frame heard before its link set-up.
+    pub from: crate::decoders::Callsign,
+    /// The text, UTF-8, zero padded.
+    pub text: [u8; SMS_TEXT],
+}
+
+impl Default for SmsEntry {
+    fn default() -> Self {
+        SmsEntry { mode: SmsEntry::M17, flags: 0, at: 0, len: 0, id: 0, from: crate::decoders::Callsign::NONE, text: [0; SMS_TEXT] }
+    }
+}
+
+impl SmsEntry {
+    /// The message came in on M17.
+    pub const M17: u8 = 0;
+    /// The message came in on DMR.
+    pub const DMR: u8 = 1;
+    /// Written here, waiting to go: no transmission exists yet (the task's "TX pendiente"), so it never leaves.
+    pub const PENDING: u8 = 1;
+    /// The text was longer than [`SMS_TEXT`] and is kept cut.
+    pub const CUT: u8 = 2;
+
+    /// An entry with `text`, `mode` and `flags` (`at` in seconds since power-on).
+    pub fn new(mode: u8, flags: u8, at: u16, text: &[u8]) -> SmsEntry {
+        let mut e = SmsEntry { mode, flags, at, ..SmsEntry::default() };
+        e.set_text(text);
+        e
+    }
+
+    fn set_text(&mut self, text: &[u8]) {
+        let n = text.len().min(SMS_TEXT);
+        self.len = n as u8;
+        self.text[..n].copy_from_slice(&text[..n]);
+        self.flags = self.flags & !SmsEntry::CUT | if text.len() > SMS_TEXT { SmsEntry::CUT } else { 0 };
+    }
+
+    /// An M17 frame's message: its source callsign and its text. None when it carried none.
+    pub fn of_m17(f: &crate::decoders::M17Frame, at: u16) -> Option<SmsEntry> {
+        if f.sms.is_empty() {
+            return None;
+        }
+        let mut e = SmsEntry::new(SmsEntry::M17, 0, at, f.sms.as_bytes());
+        e.from = f.src;
+        Some(e)
+    }
+
+    /// A DMR burst's short message: its source ID and its text. None for any other burst, or an empty message.
+    pub fn of_dmr(f: &crate::decoders::DmrFrame, at: u16) -> Option<SmsEntry> {
+        let crate::decoders::DmrData::Sms { source, text, .. } = f.data else { return None };
+        if text.is_empty() {
+            return None;
+        }
+        let mut e = SmsEntry::new(SmsEntry::DMR, 0, at, text.as_bytes());
+        e.id = source & 0x00FF_FFFF;
+        Some(e)
+    }
+
+    /// The text, always UTF-8 as the radio's own screens take it (a damaged frame's bytes kept as they are, made
+    /// safe to draw: a byte that isn't text reads as a space).
+    pub fn text(&self) -> &[u8] {
+        &self.text[..(self.len as usize).min(SMS_TEXT)]
+    }
+
+    pub fn pending(&self) -> bool {
+        self.flags & SmsEntry::PENDING != 0
+    }
+
+    pub fn cut(&self) -> bool {
+        self.flags & SmsEntry::CUT != 0
+    }
+}
+
+/// The ring of short messages, newest first for its readers: eight entries, the ninth pushed over the oldest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmsRing {
+    /// Where the next entry goes.
+    head: u8,
+    /// How many are in (0 to [`SMS_RING`]).
+    n: u8,
+    entries: [SmsEntry; SMS_RING],
+}
+
+impl Default for SmsRing {
+    fn default() -> Self {
+        SmsRing { head: 0, n: 0, entries: [SmsEntry::default(); SMS_RING] }
+    }
+}
+
+impl SmsRing {
+    /// Adds one, the oldest going once it is full.
+    pub fn push(&mut self, e: SmsEntry) {
+        self.entries[self.head as usize % SMS_RING] = e;
+        self.head = (self.head + 1) % SMS_RING as u8;
+        self.n = (self.n + 1).min(SMS_RING as u8);
+    }
+
+    pub fn len(&self) -> usize {
+        self.n as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Entry `i`, newest first.
+    pub fn get(&self, i: usize) -> Option<&SmsEntry> {
+        if i >= self.n as usize {
+            return None;
+        }
+        let k = (self.head as usize + SMS_RING - 1 - i) % SMS_RING;
+        Some(&self.entries[k])
+    }
+
+    /// Empty every entry (a test's, or the radio's at power-on through [`SmsRing::default`]).
+    pub fn clear(&mut self) {
+        *self = SmsRing::default();
+    }
+}
+
+/// M17-1, DMR-1: one finding, from the DSP task to the Radio task, which keeps the last of each in
+/// [`LiveAll::digi`] and the messages in its ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DigiFound {
+    M17(crate::decoders::M17Frame),
+    Dmr(crate::decoders::DmrFrame),
+}
+
+/// M17-1, DMR-1: the short message the SMS screen writes, a [`RadioCmd::DigiSms`] part at a time (a command is 8
+/// bytes, so a message comes a few characters at a time). A part 0 starts one: its first byte the message's
+/// length, four characters after it; each part after it adds five.
+///
+/// A message is done when its declared length is in ([`SmsAsm::push`] hands it out), or when another part 0
+/// starts: its parts stopped coming, and what it got is what the screens show. The text never runs past what an
+/// entry keeps ([`SMS_TEXT`]): a longer message is kept cut and says so ([`SmsEntry::CUT`]). 38 bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmsAsm {
+    /// A message is being built: its part 0 came and it isn't done.
+    on: bool,
+    /// The mode ([`SmsEntry::M17`] or [`SmsEntry::DMR`]), the length part 0 declared, and the part expected next.
+    mode: u8,
+    want: u8,
+    next: u8,
+    /// The characters received, up to `want`, and the first [`SMS_TEXT`] of them.
+    got: u16,
+    text: [u8; SMS_TEXT],
+}
+
+impl SmsAsm {
+    /// One part of the message: `Some` when a message completes with it, its text (its `at` left 0 and its flags
+    /// without [`SmsEntry::PENDING`], for the caller to stamp and set: what the screen wrote is pending).
+    pub fn push(&mut self, p: &DigiSmsPart) -> Option<SmsEntry> {
+        if p.part == 0 {
+            // A new message starts, and one being built ends here: its parts stopped coming (one was lost, or the
+            // screen began another), so it goes out with what it got. The part alone can hold a whole message
+            // (four characters or fewer); one entry comes out of a part, so when both happen the one that ended
+            // goes out now and the new one, complete at once, with its next part.
+            let ended = self.end();
+            self.start(p);
+            return ended.or_else(|| self.complete());
+        }
+        if !self.on {
+            return None; // a part whose part 0 never came: nothing to add it to
+        }
+        if p.part != self.next {
+            // A part was lost: the rest can't be placed after the gap, so the message ends with what arrived (the
+            // parts after the gap are dropped until a part 0 starts another).
+            return self.end();
+        }
+        self.next = self.next.saturating_add(1);
+        self.add(&p.b[..DigiSmsPart::REST]);
+        self.complete()
+    }
+
+    /// Part 0: the message's mode, its length and its four characters.
+    fn start(&mut self, p: &DigiSmsPart) {
+        self.on = true;
+        (self.mode, self.want, self.next, self.got) = (p.mode, p.b[0], 1, 0);
+        self.text = [0; SMS_TEXT];
+        self.add(&p.b[1..1 + DigiSmsPart::FIRST]);
+    }
+
+    /// Adds the characters a part carries, cut to the message's declared length and to [`SMS_TEXT`].
+    fn add(&mut self, chars: &[u8]) {
+        let take = chars.len().min(self.want as usize - self.got as usize); // the declared length rules
+        let at = (self.got as usize).min(SMS_TEXT);
+        let n = take.min(SMS_TEXT - at);
+        self.text[at..at + n].copy_from_slice(&chars[..n]);
+        self.got += take as u16;
+    }
+
+    /// The message, done when its declared length is in.
+    fn complete(&mut self) -> Option<SmsEntry> {
+        if self.got < self.want as u16 {
+            return None;
+        }
+        self.end()
+    }
+
+    /// The message ends here with what it got: None when nothing was being built, or it got no character (a
+    /// length of 0 is nothing to show).
+    fn end(&mut self) -> Option<SmsEntry> {
+        if !self.on {
+            return None;
+        }
+        self.on = false;
+        if self.got == 0 {
+            return None;
+        }
+        let n = (self.got as usize).min(SMS_TEXT);
+        let mut e = SmsEntry::new(self.mode, 0, 0, &self.text[..n]);
+        if self.got as usize > SMS_TEXT {
+            e.flags |= SmsEntry::CUT; // what didn't fit: the entry keeps the first SMS_TEXT and says so
+        }
+        Some(e)
+    }
 }
 
 /// Transmit now (TX-22).
@@ -1285,7 +1679,7 @@ mod tests {
 
     #[test]
     fn small() {
-        assert!(core::mem::size_of::<RadioCmd>() <= 8);
+        assert!(core::mem::size_of::<RadioCmd>() <= 8, "a command rides in 8 bytes: {}", core::mem::size_of::<RadioCmd>());
         // The snapshot isn't queued (one copy in the watch, the Radio task's and the UI's); the exclusive
         // modes share one slot in it, the largest being the band scope's 240 bars (SCOPE-9: 308 bytes, about
         // 0.45 KB more over the three copies than with 56 bars; accepted Oct 6, 2026).
@@ -1294,11 +1688,228 @@ mod tests {
         // channel numbers (SCAN-19.1, HOME-4.1: 5 bytes a slot, 4 more with the padding, 22 in 24) to 340; the
         // DTMF heard (DEC-6.1: 7 bytes a slot, 12 digits a nibble each) to 364; the slots the watch leaves out
         // (WATCH-16.2) and the APRS squelch's counts (SQL-19.4) to 372; the relay guard's refusals (SAFE-22.1, one
-        // byte, 4 with alignment) to 376.
-        assert!(core::mem::size_of::<LiveAll>() <= 376, "{}", core::mem::size_of::<LiveAll>());
+        // byte, 4 with alignment) to 376; the digital modes' state (M17-1, DMR-1: the last finding of each, 28 and
+        // 24, and the eight short messages of 52 with their count, 424: 472) to 848.
+        assert!(core::mem::size_of::<LiveAll>() <= 848, "{}", core::mem::size_of::<LiveAll>());
+        // The SMS screen's assembler (M17-1, DMR-1): the message being built (its mode, declared length, part
+        // and characters) and the first SMS_TEXT of its text.
+        assert!(core::mem::size_of::<SmsAsm>() <= 40, "{}", core::mem::size_of::<SmsAsm>());
         // Each reader of the GPS watch keeps a copy of the fix; the sky list only the UI.
         assert!(core::mem::size_of::<GpsFix>() <= 32);
         assert!(core::mem::size_of::<GpsSky>() <= 81);
+    }
+
+    /// M17-1, DMR-1: the ring keeps eight, newest first, and the ninth pushed takes the oldest's place.
+    #[test]
+    fn sms_ring_wraps() {
+        let mut r = SmsRing::default();
+        assert!(r.is_empty() && r.get(0).is_none(), "empty at power-on");
+        for i in 0..SMS_RING {
+            r.push(SmsEntry::new(SmsEntry::M17, 0, i as u16, &[b'A' + i as u8]));
+        }
+        assert_eq!(r.len(), SMS_RING);
+        assert_eq!(r.get(0).unwrap().text(), b"H", "the newest first");
+        assert_eq!(r.get(SMS_RING - 1).unwrap().text(), b"A");
+        r.push(SmsEntry::new(SmsEntry::DMR, SmsEntry::PENDING, 8, b"nine"));
+        assert_eq!(r.len(), SMS_RING, "still eight");
+        assert_eq!(r.get(0).unwrap().text(), b"nine");
+        assert_eq!(r.get(SMS_RING - 1).unwrap().text(), b"B", "the oldest went");
+        assert!(r.get(SMS_RING).is_none());
+        r.clear();
+        assert!(r.is_empty());
+    }
+
+    /// M17-1, DMR-1: a message's text is cut at what an entry keeps, and says so; a frame that carried none adds
+    /// nothing.
+    #[test]
+    fn sms_entry_text() {
+        let long = [b'x'; SMS_TEXT + 5];
+        let e = SmsEntry::new(SmsEntry::M17, 0, 10, &long);
+        assert_eq!(e.text().len(), SMS_TEXT);
+        assert!(e.cut());
+        assert!(!e.pending());
+        let p = SmsEntry::new(SmsEntry::DMR, SmsEntry::PENDING, 10, b"hi");
+        assert!(p.pending() && !p.cut());
+        let mut f = crate::decoders::M17Frame {
+            kind: crate::decoders::M17Kind::Packet,
+            dst: crate::decoders::Callsign::NONE,
+            src: crate::decoders::Callsign::NONE,
+            stream: false,
+            data_type: 1,
+            can: 0,
+            encrypted: false,
+            number: 0,
+            end: true,
+            lich: 0,
+            confidence: 200,
+            sms: crate::decoders::SmsText::NONE,
+        };
+        assert!(SmsEntry::of_m17(&f, 1).is_none(), "no text, no entry");
+        f.src = crate::decoders::Callsign::of(&um17::address::encode("VE7XYZ").unwrap());
+        f.sms = crate::decoders::SmsText::of(b"QSL de VE7XYZ");
+        let e = SmsEntry::of_m17(&f, 42).expect("a packet's message");
+        assert_eq!((e.mode, e.at, e.text()), (SmsEntry::M17, 42, &b"QSL de VE7XYZ"[..]));
+        assert_eq!(e.from.as_str(), "VE7XYZ");
+    }
+
+    /// [`RadioCmd::DigiSms`]'s part 0 for a test: the message's declared length and its first four characters.
+    fn sms_first(mode: u8, len: u8, chars: &[u8]) -> DigiSmsPart {
+        let mut p = DigiSmsPart { part: 0, mode, b: [0; 5] };
+        p.b[0] = len;
+        let n = chars.len().min(DigiSmsPart::FIRST);
+        p.b[1..1 + n].copy_from_slice(&chars[..n]);
+        p
+    }
+
+    /// A part after it: five characters.
+    fn sms_next(part: u8, mode: u8, chars: &[u8]) -> DigiSmsPart {
+        let mut p = DigiSmsPart { part, mode, b: [0; 5] };
+        let n = chars.len().min(DigiSmsPart::REST);
+        p.b[..n].copy_from_slice(&chars[..n]);
+        p
+    }
+
+    /// M17-1, DMR-1: a message of one part (four characters or fewer) is there with part 0, cut to its declared
+    /// length; the length is what counts, not the characters that came.
+    #[test]
+    fn sms_asm_one_part() {
+        let mut a = SmsAsm::default();
+        let e = a.push(&sms_first(SmsEntry::M17, 3, b"QSL")).expect("a whole message in part 0");
+        assert_eq!((e.mode, e.at, e.flags, e.text()), (SmsEntry::M17, 0, 0, &b"QSL"[..]), "stamped by the caller");
+        assert_eq!(a.push(&sms_next(1, SmsEntry::M17, b"xyz")), None, "nothing being built: dropped");
+        // Four characters declared, four carried: complete; the fifth of a longer part would be past the length.
+        let e = a.push(&sms_first(SmsEntry::DMR, 4, b"ABCD")).expect("four");
+        assert_eq!(e.text(), b"ABCD");
+        // Six declared: part 0's four and two of the five after it.
+        assert_eq!(a.push(&sms_first(SmsEntry::DMR, 6, b"ABCD")), None);
+        let e = a.push(&sms_next(1, SmsEntry::DMR, b"EFGHI")).expect("six");
+        assert_eq!(e.text(), b"ABCDEF", "the declared length rules");
+    }
+
+    /// M17-1, DMR-1: a message of several parts comes out whole when its length is in, its mode kept.
+    #[test]
+    fn sms_asm_parts() {
+        let mut a = SmsAsm::default();
+        assert_eq!(a.push(&sms_first(SmsEntry::DMR, 9, b"ABCD")), None, "4 of 9");
+        let e = a.push(&sms_next(1, SmsEntry::DMR, b"EFGHI")).expect("the ninth character");
+        assert_eq!((e.mode, e.text()), (SmsEntry::DMR, &b"ABCDEFGHI"[..]));
+        // Its next part finds nothing being built.
+        assert_eq!(a.push(&sms_next(2, SmsEntry::DMR, b"JKLMN")), None);
+        // Twenty-two: part 0's four and parts 1 to 3 with the last one cut to its length.
+        assert_eq!(a.push(&sms_first(SmsEntry::M17, 22, b"ABCD")), None);
+        assert_eq!(a.push(&sms_next(1, SmsEntry::M17, b"EFGHI")), None, "9 of 22");
+        assert_eq!(a.push(&sms_next(2, SmsEntry::M17, b"JKLMN")), None, "14 of 22");
+        assert_eq!(a.push(&sms_next(3, SmsEntry::M17, b"OPQRS")), None, "19 of 22");
+        let e = a.push(&sms_next(4, SmsEntry::M17, b"TUVWX")).expect("22, its fifth letter past the length");
+        assert_eq!((e.mode, e.text()), (SmsEntry::M17, &b"ABCDEFGHIJKLMNOPQRSTUV"[..]));
+    }
+
+    /// M17-1, DMR-1: a lost part ends the message with what arrived (the parts after the gap can't be placed and
+    /// are dropped), and a new part 0 ends one still being built the same way.
+    #[test]
+    fn sms_asm_lost_part() {
+        let mut a = SmsAsm::default();
+        assert_eq!(a.push(&sms_first(SmsEntry::M17, 20, b"ABCD")), None);
+        assert_eq!(a.push(&sms_next(1, SmsEntry::M17, b"EFGHI")), None, "9 of 20");
+        let e = a.push(&sms_next(3, SmsEntry::M17, b"KLMNO")).expect("the gap ends it");
+        assert_eq!(e.text(), b"ABCDEFGHI");
+        assert!(!e.cut(), "cut is the text past SMS_TEXT, not a gap");
+        assert_eq!(a.push(&sms_next(4, SmsEntry::M17, b"PQRST")), None, "after the gap: dropped");
+        // A part 0 ends a message still building: it goes out with what it got, and the new one follows.
+        assert_eq!(a.push(&sms_first(SmsEntry::DMR, 20, b"WXYZ")), None);
+        let e = a.push(&sms_first(SmsEntry::M17, 2, b"hi")).expect("the part 0 ended it");
+        assert_eq!((e.mode, e.text()), (SmsEntry::DMR, &b"WXYZ"[..]), "the message it ended, not the new one");
+        let e = a.push(&sms_next(1, SmsEntry::M17, b"there")).expect("the new one, complete since its part 0");
+        assert_eq!((e.mode, e.text()), (SmsEntry::M17, &b"hi"[..]));
+    }
+
+    /// M17-1, DMR-1: a message declaring no length is nothing to show, and leaves the assembler idle.
+    #[test]
+    fn sms_asm_zero_length() {
+        let mut a = SmsAsm::default();
+        assert_eq!(a.push(&sms_first(SmsEntry::DMR, 0, b"ZZZZ")), None, "nothing to show");
+        assert_eq!(a.push(&sms_next(1, SmsEntry::DMR, b"abcde")), None, "nothing being built");
+        // The next part 0 starts a message of its own, whole.
+        let e = a.push(&sms_first(SmsEntry::M17, 3, b"yes")).expect("a whole message");
+        assert_eq!((e.mode, e.text()), (SmsEntry::M17, &b"yes"[..]));
+    }
+
+    /// M17-1, DMR-1: a message longer than an entry keeps is cut at [`SMS_TEXT`] and says so; the whole of it is
+    /// counted, so its length still ends it.
+    #[test]
+    fn sms_asm_long_cut() {
+        let mut a = SmsAsm::default();
+        let len = (SMS_TEXT + 13) as u8; // 45: part 0's four and eight parts of five but for the last
+        assert_eq!(a.push(&sms_first(SmsEntry::M17, len, b"abcd")), None);
+        let mut part = 1;
+        let e = loop {
+            let p = sms_next(part, SmsEntry::M17, b"01234");
+            part += 1;
+            if let Some(e) = a.push(&p) {
+                break e;
+            }
+            assert!(part < 60, "it never completed");
+        };
+        assert_eq!(e.text().len(), SMS_TEXT);
+        assert!(e.cut());
+        assert_eq!(e.text(), b"abcd0123401234012340123401234012");
+        // Every part of it was counted: 45 characters, its length, and no more.
+        assert_eq!(part - 1, 9, "4 + 8 x 5 + 1");
+    }
+
+    /// M17-1, DMR-1: a finding fills its mode's last one (its fields, its counters saturating) and puts the
+    /// message it carried in the ring; the other mode's state stays.
+    #[test]
+    fn digi_live_found() {
+        let mut d = DigiLive::default();
+        let mut f = crate::decoders::M17Frame {
+            kind: crate::decoders::M17Kind::Stream,
+            dst: crate::decoders::Callsign::of(&um17::address::encode("ALL").unwrap()),
+            src: crate::decoders::Callsign::of(&um17::address::encode("VE7XYZ").unwrap()),
+            stream: true,
+            data_type: 1,
+            can: 0,
+            encrypted: false,
+            number: 7,
+            end: false,
+            lich: 2,
+            confidence: 180,
+            sms: crate::decoders::SmsText::of(b"QSL de VE7XYZ"),
+        };
+        d.found(&DigiFound::M17(f), 12);
+        let l = &d.m17;
+        assert_eq!((l.frames, l.kind, l.flags, l.number, l.confidence, l.at), (1, 1, M17Live::STREAM | M17Live::SMS, 7, 180, 12));
+        assert_eq!((l.src.as_str(), l.dst.as_str()), ("VE7XYZ", "ALL"));
+        assert_eq!((l.kind_name(), d.dmr.bursts), ("stream", 0), "the other mode's state stays");
+        let e = d.sms.get(0).expect("its message, in the ring");
+        assert_eq!((e.mode, e.at, e.flags, e.text(), e.from.as_str()), (SmsEntry::M17, 12, 0, &b"QSL de VE7XYZ"[..], "VE7XYZ"));
+        // A packet frame: no stream number kept.
+        f.kind = crate::decoders::M17Kind::Packet;
+        f.stream = false;
+        f.number = 0;
+        f.sms = crate::decoders::SmsText::NONE;
+        d.found(&DigiFound::M17(f), 20);
+        assert_eq!((d.m17.frames, d.m17.kind, d.m17.flags, d.m17.number, d.m17.at), (2, 2, 0, 0, 20));
+        assert_eq!(d.sms.len(), 1, "no text, no entry");
+        // DMR: a short message names its destination and sender; voice names neither.
+        let burst = |data| crate::decoders::DmrFrame { sync: udmr::sync::Kind::BsData, cc: 3, slot: 2, data, fixed: 5, sync_errors: 0, confidence: 200 };
+        d.found(&DigiFound::Dmr(burst(crate::decoders::DmrData::Sms { dest: 9, source: 0x12_3456, group: false, text: crate::decoders::SmsText::of(b"hola") })), 30);
+        let l = &d.dmr;
+        assert_eq!((l.bursts, l.cc, l.slot, l.kind, l.tg, l.src, l.confidence, l.fixed, l.at), (1, 3, 2, 1, 9, 0x12_3456, 200, 5, 30));
+        let e = d.sms.get(0).expect("its message");
+        assert_eq!((e.mode, e.at, e.text(), e.id), (SmsEntry::DMR, 30, &b"hola"[..], 0x12_3456));
+        d.found(&DigiFound::Dmr(burst(crate::decoders::DmrData::Voice)), 31);
+        assert_eq!((d.dmr.bursts, d.dmr.kind, d.dmr.tg, d.dmr.src, d.dmr.at), (2, 2, 0, 0, 31));
+        assert_eq!(d.sms.len(), 2, "voice carries no message");
+        // A control block: its target and caller.
+        d.found(&DigiFound::Dmr(burst(crate::decoders::DmrData::Csbk { opcode: 4, target: 0x00AB_CDEF, source: 0x11_2233, group: true })), 32);
+        assert_eq!((d.dmr.kind, d.dmr.tg, d.dmr.src), (0, 0x00AB_CDEF, 0x11_2233));
+        // The counters saturate.
+        d.m17.frames = u16::MAX;
+        d.dmr.bursts = u16::MAX;
+        d.found(&DigiFound::M17(f), 40);
+        d.found(&DigiFound::Dmr(burst(crate::decoders::DmrData::Voice)), 41);
+        assert_eq!((d.m17.frames, d.dmr.bursts), (u16::MAX, u16::MAX));
     }
 
     /// BCR-32, HF-35: the fixed AGC scale maps 1 to index 0 (the most gain) and 10 to the chip's top; 0 is
