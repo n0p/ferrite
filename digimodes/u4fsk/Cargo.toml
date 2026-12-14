@@ -1,0 +1,13 @@
+[package]
+name = "u4fsk"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "Four-level FSK modem for microcontrollers: RRC pulse shaping, symbol timing recovery and a slicer for M17 and DMR. Integer only, no_std, no allocation."
+keywords = ["ham-radio", "no-std", "embedded"]
+categories = ["embedded", "no-std"]
+
+[lints]
+workspace = true

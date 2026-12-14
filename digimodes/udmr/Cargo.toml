@@ -1,0 +1,13 @@
+[package]
+name = "udmr"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "DMR Tier II layer 2 for microcontrollers: sync, CACH, BPTC(196,96), RS(12,9), CSBK and short data. no_std, no allocation."
+keywords = ["ham-radio", "no-std", "embedded"]
+categories = ["embedded", "no-std"]
+
+[lints]
+workspace = true

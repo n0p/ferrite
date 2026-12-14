@@ -1332,6 +1332,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "u4fsk"
+version = "0.1.0"
+
+[[package]]
 name = "uafsk"
 version = "0.1.0"
 dependencies = [
@@ -1348,6 +1352,10 @@ dependencies = [
  "serde_json",
  "udsp",
 ]
+
+[[package]]
+name = "udmr"
+version = "0.1.0"
 
 [[package]]
 name = "udsc"
@@ -1397,6 +1405,10 @@ dependencies = [
  "uafsk",
  "udsp",
 ]
+
+[[package]]
+name = "um17"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-ident"

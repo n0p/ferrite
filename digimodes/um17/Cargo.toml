@@ -1,0 +1,13 @@
+[package]
+name = "um17"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "M17 protocol for microcontrollers: link set-up, stream and packet framing, Golay and convolutional coding, callsigns. no_std, no allocation."
+keywords = ["ham-radio", "no-std", "embedded"]
+categories = ["embedded", "no-std"]
+
+[lints]
+workspace = true
