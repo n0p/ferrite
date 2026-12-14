@@ -664,6 +664,18 @@ pub mod what {
     /// go: the capcode (u32, 1 to 2,097,151), then the name (12 bytes, 0-padded, 1-12 printable ASCII),
     /// [`super::PAGER_NAME_LEN`] bytes; a record of length 0 clears it.
     pub const PAGER_NAME: u8 = 17;
+    /// A channel's DMR entry (chapter 28b, DMR-1), by channel number 0-4031 (as [`POSITION`] goes): the 10-byte
+    /// record of `ferrite_app::dmr::dmr_ch_encode` (channel number u16 little-endian, colour code in bits 3:0 of
+    /// the next byte and timeslot in its bit 4 (0 = TS1, 1 = TS2), talkgroup 24 bits little-endian in three bytes,
+    /// three zero bytes, [`super::DMR_CHAN_LEN`] bytes. The record's channel number must be the index; a record of
+    /// length 0 clears the entry (the channel then uses the settings' defaults). `READ_MANY` lists only the
+    /// channels that have one; `USED` is a bitmap of 4032 bits.
+    pub const DMR_CHANNEL: u8 = 18;
+    /// A DMR contact or talkgroup (chapter 28b, DMR-1), index 0-255, by `READ_MANY` and `WRITE_MANY` as the pager
+    /// names go: the kind (u8: 0 a private contact, 1 a talkgroup), the 24-bit subscriber or group ID
+    /// (little-endian, three bytes), then the name (16 bytes, 0-padded, 1-16 printable ASCII),
+    /// [`super::DMR_CONTACT_LEN`] bytes. A record of length 0 clears it.
+    pub const DMR_CONTACT: u8 = 19;
 }
 
 /// A satellite record's length (LINK-63).
@@ -676,6 +688,14 @@ pub const RADIO_LEN: usize = 14;
 pub const ACARS_OWN_LEN: usize = 32;
 /// [`what::PAGER_NAME`]'s length.
 pub const PAGER_NAME_LEN: usize = 16;
+/// [`what::DMR_CHANNEL`]'s length.
+pub const DMR_CHAN_LEN: usize = 10;
+/// [`what::DMR_CONTACT`]'s length.
+pub const DMR_CONTACT_LEN: usize = 20;
+/// The DMR channels a radio holds: the channel numbers 0-4031.
+pub const DMR_CHANNELS_MAX: u16 = 4032;
+/// The most DMR contacts and talkgroups.
+pub const DMR_CONTACTS_MAX: u16 = 256;
 /// The most satellites (SAT-2).
 pub const SATS_MAX: u16 = 32;
 
