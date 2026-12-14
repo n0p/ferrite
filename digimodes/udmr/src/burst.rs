@@ -311,7 +311,8 @@ enum RcField {
 /// The centre of a data burst carrying Reverse Channel signalling, in transmission order: the EMB's bits and the RC
 /// PDU's interleaved with them.
 /// ETSI TS 102 361-1 annex E (table E.2), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-const RC_CENTRE: [RcField; 48] = [
+#[used]
+static RC_CENTRE: [RcField; 48] = [
     RcField::Emb(0),
     RcField::Emb(1),
     RcField::Emb(2),

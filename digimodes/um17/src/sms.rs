@@ -46,7 +46,7 @@ pub fn text(payload: &[u8]) -> Option<&str> {
     }
     let rest = &payload[1..];
     let end = rest.iter().position(|&b| b == 0)?;
-    core::str::from_utf8(&rest[..end]).ok()
+    crate::utf8::decode(&rest[..end])
 }
 
 /// The blocks a text takes: 1 to [`BLOCKS`], or `None` for an empty or too long text.
@@ -110,6 +110,6 @@ impl Sms {
         while len > 0 && self.text[len - 1] == b' ' {
             len -= 1;
         }
-        core::str::from_utf8(&self.text[..len]).ok()
+        crate::utf8::decode(&self.text[..len])
     }
 }

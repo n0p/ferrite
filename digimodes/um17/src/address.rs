@@ -62,11 +62,16 @@ pub struct Text {
 }
 
 impl Text {
+    /// The characters as bytes, always from the alphabet and '#'.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+
     /// The characters, always ASCII.
     #[inline]
     pub fn as_str(&self) -> &str {
-        // The buffer only ever holds characters of the alphabet and '#', all ASCII.
-        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+        crate::utf8::decode(self.as_bytes()).unwrap_or("")
     }
 }
 

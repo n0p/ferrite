@@ -646,7 +646,8 @@ pub async fn task() {
     let mut ports = Ports::new();
     let fastest = ferrite_core::link::RATES.iter().copied().filter(|&r| crate::hal::uart::rate_ok(crate::report::UART_CPS, r)).max();
     ports.set_cable_max_baud(fastest.unwrap_or(115_200));
-    // Bring-up: the receiver on the cable log once a second while it changes.
+    // Bring-up: the receiver on the cable log once a second while it changes (only with the cable log built in).
+    #[cfg(feature = "cable-log")]
     let mut logged = (LiveAll::default(), Instant::now());
     // The APRS task (chapter 25): it feeds the App and the store, so it runs here.
     let mut aprs = super::aprs::Aprs::new();
@@ -704,6 +705,7 @@ pub async fn task() {
             bringup::line(b"log off: the terminal has the cable");
             bringup::ON.store(false, Relaxed);
         }
+        #[cfg(feature = "cable-log")]
         if bringup::ON.load(Relaxed) && logged.1.elapsed() >= Duration::from_secs(1) {
             if let Some(l) = live_rx.try_get() {
                 if l != logged.0 {
@@ -1508,6 +1510,7 @@ fn log_input(i: &Input) {
 }
 
 /// Bring-up log: the receivers' snapshot, a line per slot.
+#[cfg(feature = "cable-log")]
 fn log_live(l: &LiveAll) {
     for (i, s) in l.slots.iter().enumerate() {
         bringup::linef(|b| {

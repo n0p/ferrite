@@ -74,6 +74,8 @@ pub mod softsq;
 pub mod sstv;
 /// The SSTV codec, for the App and the firmware.
 pub use usstv;
+/// The UTF-8 check the interrupt-context paths use instead of `core::str::from_utf8` (slow flash).
+pub use um17::utf8;
 pub mod aprssq;
 pub mod permit;
 pub mod sqcal;

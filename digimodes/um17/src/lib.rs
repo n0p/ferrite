@@ -50,6 +50,7 @@ pub mod randomizer;
 pub mod sms;
 pub mod stream;
 pub mod sync;
+pub mod utf8;
 
 pub use address::{Address, Kind};
 pub use conv::{Scheme, Viterbi};

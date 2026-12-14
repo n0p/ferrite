@@ -10,7 +10,7 @@
 //! Because the pulse extends `span` symbols *past* the current one, the modulator runs `span` symbols behind its
 //! input ([`Modulator::latency`]); [`Modulator::flush`] pushes that tail out as the trailing ramp.
 
-use crate::rrc::{self, Alpha, BAUD, MAX_SPAN, RATES, SPANS};
+use crate::rrc::{self, Alpha, BAUD, MAX_SPAN};
 use crate::DibitMap;
 
 /// Settings for transmission.
@@ -64,8 +64,8 @@ pub struct Modulator {
 
 impl Modulator {
     pub fn new(cfg: TxConfig) -> Self {
-        assert!(RATES.contains(&cfg.rate_hz), "rate_hz must be 24000 or 48000");
-        assert!(SPANS.contains(&cfg.span), "span must be 4 or 6");
+        assert!(matches!(cfg.rate_hz, 24_000 | 48_000), "rate_hz must be 24000 or 48000");
+        assert!(matches!(cfg.span, 4 | 6), "span must be 4 or 6");
         assert!(cfg.amp > 0 && cfg.amp <= TxConfig::MAX_AMP, "amp must be 1 to MAX_AMP");
         let tps = (cfg.rate_hz / BAUD) as usize;
         let span = cfg.span as usize;

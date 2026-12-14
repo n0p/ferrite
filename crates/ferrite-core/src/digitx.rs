@@ -37,7 +37,7 @@ pub const M17_PREAMBLE_SYMBOLS: usize = 192;
 /// M17's end-of-transmission marker: 192 symbols of the repeating 0x555D pattern (§1.4.5).
 pub const M17_EOT_SYMBOLS: usize = 192;
 /// One period of the EoT pattern, 0x555D as M17 symbols (+3,+3,+3,+3,+3,+3,-3,+3).
-pub const M17_EOT_PATTERN: [i8; 8] = [3, 3, 3, 3, 3, 3, -3, 3];
+pub static M17_EOT_PATTERN: [i8; 8] = [3, 3, 3, 3, 3, 3, -3, 3];
 /// DMR preamble symbols before the first slot (the receiver's timing loop; 192 symbols, 40 ms, as the RX tests).
 pub const DMR_PREAMBLE_SYMBOLS: usize = 192;
 /// Dibits (symbols) in one DMR burst: 264 bits / 2.

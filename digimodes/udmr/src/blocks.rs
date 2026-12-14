@@ -86,22 +86,22 @@ impl BlockCode {
 /// The standard heads the table "(20,8,7)"; the matrix it prints is the shortened extended Golay code, whose minimum
 /// distance is 8 (a test here measures it), so three bit errors are always corrected.
 /// ETSI TS 102 361-1 §B.3.1 (table B.11), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-pub static GOLAY_20_8: BlockCode = BlockCode::new(
-    &[
-        0b0011_1101_1010,
-        0b1101_1001_1001,
-        0b0110_1100_1101,
-        0b0011_0110_0111,
-        0b1101_1100_0110,
-        0b1010_1001_0111,
-        0b1001_0011_1110,
-        0b1000_1110_1011,
-    ],
-    20,
-);
+#[used]
+static GOLAY_20_8_ROWS: [u32; 8] = [
+    0b0011_1101_1010,
+    0b1101_1001_1001,
+    0b0110_1100_1101,
+    0b0011_0110_0111,
+    0b1101_1100_0110,
+    0b1010_1001_0111,
+    0b1001_0011_1110,
+    0b1000_1110_1011,
+];
+pub static GOLAY_20_8: BlockCode = BlockCode::new(&GOLAY_20_8_ROWS, 20);
 
 /// Quadratic residue (16,7,6): seven data bits and nine parity bits, the EMB field (colour code, privacy, LCSS).
 /// Minimum distance 6, so two bit errors are corrected and three detected.
 /// ETSI TS 102 361-1 §B.3.2 (table B.12), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-pub static QR_16_7: BlockCode =
-    BlockCode::new(&[0x04F, 0x11E, 0x1B7, 0x1E2, 0x1C9, 0x0E5, 0x073], 16);
+#[used]
+static QR_16_7_ROWS: [u32; 7] = [0x04F, 0x11E, 0x1B7, 0x1E2, 0x1C9, 0x0E5, 0x073];
+pub static QR_16_7: BlockCode = BlockCode::new(&QR_16_7_ROWS, 16);

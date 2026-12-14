@@ -63,7 +63,7 @@ impl Radio {
             return;
         };
         let entry = *self.live.digi.sms.get(at).expect("the pending entry");
-        let Ok(text) = core::str::from_utf8(entry.text()) else {
+        let Some(text) = ferrite_core::utf8::decode(entry.text()) else {
             log(b"digi send: bad utf8 ", mode as u32);
             return;
         };

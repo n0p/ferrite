@@ -28,12 +28,30 @@
 //! receiver cannot detect the polarity from the signal"), because inverting it swaps one sync burst for another.
 //! Build-time or operator setting here; the protocol layer decides with the sync word.
 
-use crate::rrc::{self, Alpha, BAUD, MAX_TAPS, RATES, SPANS};
+use crate::rrc::{self, Alpha, BAUD, MAX_TAPS};
 use crate::Symbol;
 
 /// Mean magnitude of the symbol instants the level tracker aims for, Q8: two symbol steps, the mean of
 /// |−3|, |−1|, |1|, |3| for equally likely symbols.
 const AGC_MEAN: i32 = 2 * Symbol::SCALE as i32;
+
+/// Floor of the square root of a non-negative `u64`. `core`'s `u64::isqrt` reads a 512-byte lookup table
+/// that lands in the slow flash, and the level tracker runs this once per symbol in the DSP task; Newton's
+/// method from a power-of-two upper bound needs no table.
+fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let bits = 64 - n.leading_zeros();
+    let mut x = 1u64 << bits.div_ceil(2);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
 
 /// Samples of post-DC matched filter output kept for the interpolator: the symbol instant is up to 3 samples
 /// old when it is computed, the half-symbol point 5 more, and the cubic needs one each side.
@@ -168,8 +186,8 @@ pub struct Demodulator {
 
 impl Demodulator {
     pub fn new(cfg: RxConfig) -> Self {
-        assert!(RATES.contains(&cfg.rate_hz), "rate_hz must be 24000 or 48000");
-        assert!(SPANS.contains(&cfg.span), "span must be 4 or 6");
+        assert!(matches!(cfg.rate_hz, 24_000 | 48_000), "rate_hz must be 24000 or 48000");
+        assert!(matches!(cfg.span, 4 | 6), "span must be 4 or 6");
         let tps = (cfg.rate_hz / BAUD) as i32;
         let span = cfg.span as usize;
         let Some(taps) = rrc::taps(cfg.alpha, tps as usize, span) else {
@@ -398,7 +416,7 @@ impl Demodulator {
             }
             // The four levels are evenly spaced, so their mean square is 5 steps squared; the mean magnitude is
             // two steps, which is what the AGC aims at AGC_MEAN.
-            let step = if self.ms > 0 { (self.ms as u64 / 5).isqrt() as i32 } else { LEVEL_GUESS / 2 };
+            let step = if self.ms > 0 { isqrt_u64(self.ms as u64 / 5) as i32 } else { LEVEL_GUESS / 2 };
             self.level = 2 * step;
         }
         let level = if self.level == 0 { LEVEL_GUESS } else { self.level };

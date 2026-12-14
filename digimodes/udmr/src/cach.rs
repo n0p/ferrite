@@ -138,12 +138,12 @@ impl Cach {
         let payload = self.payload & ((1 << PAYLOAD_BITS) - 1);
         let mut out = BitBuf::new();
         for &f in ORDER.iter() {
-            out.push(match f {
-                Field::At => matches!(self.access, AccessType::Busy),
-                Field::Tc => matches!(self.channel, TdmaChannel::Two),
-                Field::Lcss(n) => self.lcss.bits() & (1 << n) != 0,
-                Field::H(n) => tact & (1 << n) != 0,
-                Field::P(n) => payload & (1 << n) != 0,
+            out.push(match f.0 & 0xE0 {
+                0x20 => matches!(self.access, AccessType::Busy),
+                0x40 => matches!(self.channel, TdmaChannel::Two),
+                0x60 => self.lcss.bits() & (1 << f.bit()) != 0,
+                0x80 => tact & (1 << f.bit()) != 0,
+                _ => payload & (1 << f.bit()) != 0,
             });
         }
         out
@@ -167,14 +167,14 @@ impl Cach {
         let mut payload = 0u32;
         for (i, &f) in ORDER.iter().enumerate() {
             let v = bits.get(i);
-            match f {
-                Field::At => tact |= (v as u8) << 6,
-                Field::Tc => tact |= (v as u8) << 5,
-                Field::Lcss(n) => tact |= (v as u8) << (3 + n),
-                Field::H(n) => tact |= (v as u8) << n,
-                Field::P(n) => {
+            match f.0 & 0xE0 {
+                0x20 => tact |= (v as u8) << 6,
+                0x40 => tact |= (v as u8) << 5,
+                0x60 => tact |= (v as u8) << (3 + f.bit()),
+                0x80 => tact |= (v as u8) << f.bit(),
+                _ => {
                     if v {
-                        payload |= 1 << n;
+                        payload |= 1 << f.bit();
                     }
                 }
             }
@@ -190,46 +190,55 @@ impl Cach {
     }
 }
 
-/// What one transmitted CACH bit carries.
+/// What one transmitted CACH bit carries, packed in one byte: the top three bits are the kind (0x20 at, 0x40 tc,
+/// 0x60 LCSS, 0x80 TACT parity, 0xA0 payload) and the low five the bit number. All the kind codes are 0x20 or
+/// above, so the table's bytes cannot be mistaken for flash addresses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Field {
-    /// Access type.
-    At,
-    /// TDMA channel.
-    Tc,
-    /// LCSS bit `n`.
-    Lcss(u8),
-    /// TACT parity bit `n`.
-    H(u8),
-    /// Payload bit `n`.
-    P(u8),
+struct Field(u8);
+
+impl Field {
+    const AT: Field = Field(0x20);
+    const TC: Field = Field(0x40);
+    const fn lcss(n: u8) -> Field {
+        Field(0x60 | n)
+    }
+    const fn h(n: u8) -> Field {
+        Field(0x80 | n)
+    }
+    const fn p(n: u8) -> Field {
+        Field(0xA0 | n)
+    }
+    const fn bit(self) -> u8 {
+        self.0 & 0x1F
+    }
 }
 
 /// The CACH interleaver: for each of the 24 transmitted bits, which field bit it carries.
 /// ETSI TS 102 361-1 §B.4.1 (figure B.9), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-const ORDER: [Field; BITS] = [
-    Field::At,
-    Field::P(16),
-    Field::P(15),
-    Field::P(14),
-    Field::Tc,
-    Field::P(13),
-    Field::P(12),
-    Field::P(11),
-    Field::Lcss(1),
-    Field::P(10),
-    Field::P(9),
-    Field::P(8),
-    Field::Lcss(0),
-    Field::P(7),
-    Field::H(2),
-    Field::P(6),
-    Field::P(5),
-    Field::P(4),
-    Field::H(1),
-    Field::P(3),
-    Field::P(2),
-    Field::P(1),
-    Field::H(0),
-    Field::P(0),
+#[used]
+static ORDER: [Field; BITS] = [
+    Field::AT,
+    Field::p(16),
+    Field::p(15),
+    Field::p(14),
+    Field::TC,
+    Field::p(13),
+    Field::p(12),
+    Field::p(11),
+    Field::lcss(1),
+    Field::p(10),
+    Field::p(9),
+    Field::p(8),
+    Field::lcss(0),
+    Field::p(7),
+    Field::h(2),
+    Field::p(6),
+    Field::p(5),
+    Field::p(4),
+    Field::h(1),
+    Field::p(3),
+    Field::p(2),
+    Field::p(1),
+    Field::h(0),
+    Field::p(0),
 ];

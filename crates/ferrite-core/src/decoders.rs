@@ -18,20 +18,21 @@ pub const RATE_HZ: u32 = 24_000;
 pub const BUDGET: usize = 13 * 1024;
 
 #[allow(clippy::large_enum_variant)] // the slot is as large as its largest decoder by design
+#[repr(C, u8)]
 pub enum Decoder {
-    Off,
+    Off = 0,
     /// APRS and other 1200-baud AFSK packet (uaprs parses the frames).
-    Afsk(Afsk),
+    Afsk(Afsk) = 1,
     /// Marine DSC, channel 70.
-    Dsc(Dsc),
+    Dsc(Dsc) = 2,
     /// SSTV pictures (chapter 27a), while the SSTV screen is open.
-    Sstv(usstv::Decoder),
+    Sstv(usstv::Decoder) = 3,
     /// ACARS (ACARS-11), while the ACARS screen is open and the radio tuned for it.
-    Acars(crate::acarsrx::Demod),
+    Acars(crate::acarsrx::Demod) = 4,
     /// M17 (M17-1): its frames and the 4FSK modem under them.
-    M17(M17Rx),
+    M17(M17Rx) = 5,
     /// DMR Tier II (DMR-1): its bursts and the 4FSK modem under them.
-    Dmr(DmrRx),
+    Dmr(DmrRx) = 6,
 }
 
 /// A screen that takes the slot while it's open, the other decoders waiting (SSTV-1, ACARS-11).
@@ -95,7 +96,7 @@ impl Callsign {
         let Some(t) = um17::address::decode(addr) else {
             return Callsign::NONE;
         };
-        let s = t.as_str().as_bytes();
+        let s = t.as_bytes();
         let mut c = Callsign::NONE;
         c.len = s.len().min(CALLSIGN_CHARS) as u8;
         c.b[..c.len as usize].copy_from_slice(&s[..c.len as usize]);
@@ -105,7 +106,7 @@ impl Callsign {
     /// The characters, always ASCII.
     pub fn as_str(&self) -> &str {
         // Only the address alphabet and '#' ever go in.
-        core::str::from_utf8(&self.b[..self.len as usize]).unwrap_or("")
+        um17::utf8::decode(&self.b[..self.len as usize]).unwrap_or("")
     }
 
     pub fn is_empty(&self) -> bool {
@@ -146,7 +147,7 @@ impl SmsText {
 
     /// The text as UTF-8, when it is (both modes send UTF-8, and a damaged frame may not).
     pub fn as_str(&self) -> Option<&str> {
-        core::str::from_utf8(self.as_bytes()).ok()
+        um17::utf8::decode(self.as_bytes())
     }
 
     pub fn len(&self) -> usize {
@@ -990,12 +991,26 @@ fn set_sstv(d: &mut Decoder) {
 
 #[inline(never)]
 fn set_m17(d: &mut Decoder) {
-    *d = Decoder::m17();
+    debug_assert!(matches!(d, Decoder::Off));
+    // SAFETY: `#[repr(C, u8)]` puts the tag in byte 0 and the payload at `align_of::<Decoder>()`. `set` dropped
+    // the old decoder and left `Off`, whose drop glue is trivial; the tag is written first and the payload then
+    // holds a valid `M17Rx`. Built in place: a `Decoder` temporary is 6 KB on the DSP task's stack (ferrite#73).
+    unsafe {
+        let p = (d as *mut Decoder).cast::<u8>();
+        p.write(5);
+        p.add(core::mem::align_of::<Decoder>()).cast::<M17Rx>().write(M17Rx::new(RATE_HZ));
+    }
 }
 
 #[inline(never)]
 fn set_dmr(d: &mut Decoder) {
-    *d = Decoder::dmr();
+    debug_assert!(matches!(d, Decoder::Off));
+    // SAFETY: as in `set_m17`, with the DMR variant's tag.
+    unsafe {
+        let p = (d as *mut Decoder).cast::<u8>();
+        p.write(6);
+        p.add(core::mem::align_of::<Decoder>()).cast::<DmrRx>().write(DmrRx::new(RATE_HZ));
+    }
 }
 
 #[inline(never)]
@@ -1193,6 +1208,33 @@ mod tests {
         let n = core::mem::size_of::<Decoder>();
         std::println!("decoder slot: {n} B");
         assert!(n <= BUDGET);
+    }
+
+    /// The in-place M17/DMR set-up (ferrite#73): the variant tag is at byte 0 and the payload starts at the
+    /// enum's alignment, as `set_m17`/`set_dmr` assume.
+    #[test]
+    fn in_place_digi_decoders() {
+        let d = Decoder::m17();
+        let base = &d as *const Decoder as *const u8;
+        if let Decoder::M17(rx) = &d {
+            assert_eq!(rx as *const M17Rx as usize - base as usize, core::mem::align_of::<Decoder>());
+        } else {
+            panic!("m17 variant");
+        }
+        assert_eq!(unsafe { *base }, 5);
+        let d = Decoder::dmr();
+        let base = &d as *const Decoder as *const u8;
+        if let Decoder::Dmr(rx) = &d {
+            assert_eq!(rx as *const DmrRx as usize - base as usize, core::mem::align_of::<Decoder>());
+        } else {
+            panic!("dmr variant");
+        }
+        assert_eq!(unsafe { *base }, 6);
+        let mut slot = Decoder::Off;
+        slot.set(Claim::None, crate::msg::DecoderKind::M17);
+        assert!(matches!(slot, Decoder::M17(_)));
+        slot.set(Claim::None, crate::msg::DecoderKind::Dmr);
+        assert!(matches!(slot, Decoder::Dmr(_)));
     }
 
     /// The other slots: Off takes audio and does nothing; DSC and AFSK decode nothing from silence.

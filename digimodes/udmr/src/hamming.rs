@@ -106,33 +106,29 @@ impl Hamming {
 
 /// Hamming (7,4,3): the TACT field of the CACH — access type, TDMA channel and LC start/stop, with 3 parity bits.
 /// ETSI TS 102 361-1 §B.3.5 (table B.17), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-pub static H74: Hamming = Hamming::new(&[0b101, 0b111, 0b110, 0b011], 3);
+#[used]
+static H74_ROWS: [u8; 4] = [0b101, 0b111, 0b110, 0b011];
+pub static H74: Hamming = Hamming::new(&H74_ROWS, 3);
 
 /// Hamming (15,11,3): the row code of BPTC(196,96).
 /// ETSI TS 102 361-1 §B.3.4 (table B.15), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-pub static H1511: Hamming = Hamming::new(
-    &[
-        0b1001, 0b1101, 0b1111, 0b1110, 0b0111, 0b1010, 0b0101, 0b1011, 0b1100, 0b0110, 0b0011,
-    ],
-    4,
-);
+#[used]
+static H1511_ROWS: [u8; 11] = [
+    0b1001, 0b1101, 0b1111, 0b1110, 0b0111, 0b1010, 0b0101, 0b1011, 0b1100, 0b0110, 0b0011,
+];
+pub static H1511: Hamming = Hamming::new(&H1511_ROWS, 4);
 
 /// Hamming (13,9,3): the column code of BPTC(196,96).
 /// ETSI TS 102 361-1 §B.3.4 (table B.14), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-pub static H139: Hamming = Hamming::new(
-    &[
-        0b1111, 0b1110, 0b0111, 0b1010, 0b0101, 0b1011, 0b1100, 0b0110, 0b0011,
-    ],
-    4,
-);
+#[used]
+static H139_ROWS: [u8; 9] = [0b1111, 0b1110, 0b0111, 0b1010, 0b0101, 0b1011, 0b1100, 0b0110, 0b0011];
+pub static H139: Hamming = Hamming::new(&H139_ROWS, 4);
 
 /// Hamming (16,11,4): the row code of the variable-length BPTC used by embedded signalling and Reverse Channel.
 /// Kept here with the others because it is the same construction; this crate does not use it yet.
 /// ETSI TS 102 361-1 §B.3.4 (table B.16), `https://www.etsi.org/deliver/etsi_TS/102300_102399/10236101/02.05.01_60/ts_10236101v020501p.pdf`.
-pub static H1611: Hamming = Hamming::new(
-    &[
-        0b10011, 0b11010, 0b11111, 0b11100, 0b01110, 0b10101, 0b01011, 0b10110, 0b11001, 0b01101,
-        0b00111,
-    ],
-    5,
-);
+#[used]
+static H1611_ROWS: [u8; 11] = [
+    0b10011, 0b11010, 0b11111, 0b11100, 0b01110, 0b10101, 0b01011, 0b10110, 0b11001, 0b01101, 0b00111,
+];
+pub static H1611: Hamming = Hamming::new(&H1611_ROWS, 5);
