@@ -1334,6 +1334,9 @@ dependencies = [
 [[package]]
 name = "u4fsk"
 version = "0.1.0"
+dependencies = [
+ "udsp",
+]
 
 [[package]]
 name = "uafsk"

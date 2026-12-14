@@ -9,5 +9,8 @@ description = "Four-level FSK modem for microcontrollers: RRC pulse shaping, sym
 keywords = ["ham-radio", "no-std", "embedded"]
 categories = ["embedded", "no-std"]
 
+[dependencies]
+udsp = { path = "../udsp", version = "0.1" }
+
 [lints]
 workspace = true
