@@ -731,6 +731,7 @@ fn every_destination_draws() {
 
 mod group_a;
 mod digi;
+mod digi_channels;
 mod watch_heard;
 mod ports;
 mod sound_vox;
@@ -1232,25 +1233,25 @@ fn back_is_one_level_hold_back_is_home() {
     assert_eq!(t.app.screen(), Screen::Home);
 }
 
-/// CHAN-23, VFO-4, VFO-4.2, BCR-33: a channel's or home VFO's mode is FM, NFM, AM, NAM or WFM; USB, LSB and CW
-/// are HF mode's only.
+/// CHAN-23, VFO-4, VFO-4.2, BCR-33: a channel's or home VFO's mode is FM, NFM, AM, NAM, WFM, DMR or M17; USB, LSB
+/// and CW are HF mode's only.
 #[test]
 fn slot_modes_are_fm_nfm_am_nam_wfm() {
     let mut c = DEFAULT_CFG;
-    let mut seen = [false; 8];
-    for _ in 0..9 {
+    let mut seen = [false; 10];
+    for _ in 0..=crate::slot::SLOT_MODES {
         let v = Item::Mode.get(&c).0 + 1;
         Item::Mode.set(&mut c, v, 0);
         seen[c.mode as usize] = true;
     }
-    assert_eq!(seen, [true, true, true, false, false, false, true, true]);
+    assert_eq!(seen, [true, true, true, false, false, false, true, true, true, true]);
     let mut t = T::new();
     for on_channel in [false, true] {
         if on_channel {
             t.tap(Key::VfoMem);
             assert!(t.app.slot(0).on_channel());
         }
-        for d in [1, 1, 1, 1, -1, -1, -1, -1] {
+        for d in [1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1] {
             t.app.change(Item::Mode, d);
             assert!(crate::slot::slot_mode_ok(t.app.slot(0).cfg().mode), "mode {} on {}", t.app.slot(0).cfg().mode, if on_channel { "a channel" } else { "the VFO" });
         }

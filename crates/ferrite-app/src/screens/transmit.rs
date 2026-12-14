@@ -101,6 +101,9 @@ pub fn ptt(app: &mut App, slot: u8) {
         return; // HOME-15.4: an off slot is turned on first (\*)
     }
     if let Some(r) = key_refusal(app, slot) {
+        if r == Refusal::DigitalRxOnly {
+            return app.show_toast(b"No digital voice", b"RX only", false);
+        }
         return refuse(app, slot, r);
     }
     let emergency = txplan::emergency(tx_freq(app, slot));
@@ -121,6 +124,10 @@ pub fn dial(app: &mut App, slot: u8, keys: &[u8]) -> bool {
         return false; // LINK-19: the dialer's Send from a remote key
     }
     if let Some(r) = key_refusal(app, slot) {
+        if r == Refusal::DigitalRxOnly {
+            app.show_toast(b"No digital voice", b"RX only", false);
+            return false;
+        }
         refuse(app, slot, r);
         return false;
     }
@@ -325,6 +332,7 @@ pub fn short(r: Refusal) -> &'static str {
         Refusal::Hot => "transmitter cooling",
         Refusal::Broadcast => "broadcast playing",
         Refusal::Cable => "cable connected",
+        Refusal::DigitalRxOnly => "no digital voice",
     }
 }
 
@@ -340,7 +348,7 @@ pub(crate) fn fix(app: &App, r: Refusal) -> Option<(&'static str, &'static str, 
         Refusal::Locked | Refusal::RxOnlyBuild => Some(("MENU 0 9 8", "About", Dest::About)),
         Refusal::NoCallsign => Some(("MENU 0 8 6 1", "Callsign", Dest::Setup)),
         Refusal::RelayMismatch => Some(("MENU 5", "Offset", Dest::Value(Item::Offset))),
-        Refusal::AmRxOnly | Refusal::WfmRxOnly => Some(("MENU 3", "Mode", Dest::Value(Item::Mode))),
+        Refusal::AmRxOnly | Refusal::WfmRxOnly | Refusal::DigitalRxOnly => Some(("MENU 3", "Mode", Dest::Value(Item::Mode))),
         Refusal::InProgress
         | Refusal::ReceiveOnlyHere
         | Refusal::Crossband
@@ -383,6 +391,10 @@ pub fn tx_block(app: &App, slot: u8) -> Option<Refusal> {
     }
     if slot < SLOTS as u8 && app.tuned_cfg(slot).mode == crate::slot::WFM {
         return Some(Refusal::WfmRxOnly); // TX-20.6: says it's broadcast FM, not HF mode's "receive only here"
+    }
+    // TX-20: DMR and M17 are digital receive modes (the BK4829's data route and 4FSK decoder): no digital voice.
+    if slot < SLOTS as u8 && crate::slot::mode_digital(app.tuned_cfg(slot).mode) {
+        return Some(Refusal::DigitalRxOnly);
     }
     if let Err(r) = txplan::check(tx_freq(app, slot), app.set.tx_region(), app.set.extend_tx) {
         return Some(r);
@@ -827,6 +839,7 @@ fn refused_text(app: &App, cx: &Cx<impl ChannelStore>, why: Refusal, f: Freq10) 
         Refusal::Cable => (txt!("Console is connected over the cable: PTT is off until it disconnects. (TX-52)"), None),
         Refusal::PttAtBoot => (txt!("PTT was held at power-on. Release every PTT, then press it again. (SAFE-14)"), None),
         Refusal::Hot => (txt!("The transmitter is cooling after a long time keyed."), Some(txt!("It transmits again in a few minutes. (TX-31)"))),
+        Refusal::DigitalRxOnly => (txt!("DMR and M17 are digital receive modes: there is no digital voice transmit."), None),
     };
     let mut a = Buf::<96>::new();
     let t = crate::text::load(reason);

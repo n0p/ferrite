@@ -2247,6 +2247,16 @@ impl App {
         gps.filter(|f| !f.phone)
     }
 
+    /// The digital decoder the active slot's mode wants (DMR or M17), unless decoders are paused (Low Power Mode,
+    /// PWR-24; HF mode, HF-6.1). APRS keeps the decoder slot first when it is decoding (DEC-18): the firmware's
+    /// decoder arbiter combines the two.
+    pub fn digi_decoder(&self) -> Option<ferrite_core::msg::DecoderKind> {
+        if self.low_power() || crate::screens::hf::in_hf(self) {
+            return None;
+        }
+        crate::slot::mode_decoder(self.slot(self.active).cfg().mode)
+    }
+
     pub fn greyed(&self, item: Item) -> Option<&'static str> {
         let s = &self.slots[self.active as usize];
         match item {

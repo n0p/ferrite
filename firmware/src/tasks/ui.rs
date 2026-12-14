@@ -1032,7 +1032,7 @@ pub async fn task() {
             if house || aprs.due() {
                 aprs.poll(&mut app, store, &live, &dev, now_ms());
             }
-            if house || !super::dsp::PAGES.is_empty() {
+            if house || !super::dsp::PAGES.is_empty() || decode.decoder_due(&app) {
                 decode.poll(&mut app, store, &live);
             }
             // SSTV (chapter 27a): every turn while its screen is open or a picture goes out

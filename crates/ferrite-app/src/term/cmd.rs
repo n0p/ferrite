@@ -2927,8 +2927,8 @@ fn slot<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No
     let mut c = crate::slotctl::SlotChange::default();
     while let Some(tok) = t.next()? {
         let Tok::Word(w) = tok else { return Err(t.say_t(USAGE)) };
-        if let Some(m) = ["fm", "nfm", "am", "nam", "wfm"].iter().position(|m| same(w, m.as_bytes())) {
-            c.mode = Some(crate::slot::SLOT_MODE_IDS[m]); // BCR-33: wfm is mode 6, NAM 7 (VFO-4.2)
+        if let Some(m) = ["fm", "nfm", "am", "nam", "wfm", "dmr", "m17"].iter().position(|m| same(w, m.as_bytes())) {
+            c.mode = Some(crate::slot::SLOT_MODE_IDS[m]); // BCR-33: wfm 6, NAM 7 (VFO-4.2), DMR 8, M17 9
         } else if let Some(p) = POWERS.iter().position(|p| same(w, p.as_bytes())) {
             c.power = Some(p as u8);
         } else if same(w, b"vfo") {

@@ -4,9 +4,10 @@
 //! - **Receive:** while a decoder runs, the capture runs ([`hal::audio`]); each 8 ms half goes through
 //!   [`Decim`] to the slot. An AFSK frame with a good CRC goes to the UI task's APRS task through [`APRS_RX`], a
 //!   page to the UI task through [`PAGES`].
-//! - **One slot, two wanting it (DEC-18):** the APRS task asks for AFSK, the UI task for the pager decoder; APRS
-//!   comes first (APRS mode gives it slot C), the pagers get the slot whenever APRS doesn't want it. Background
-//!   jobs on watched slots (roadmap 6f) will share it more finely.
+//! - **One slot, two wanting it (DEC-18):** the UI task asks for APRS's AFSK when APRS is decoding, else for the
+//!   active slot's DMR/M17 decoder, and for the pager decoder; APRS comes first (APRS mode gives it slot C), the
+//!   pagers get the slot whenever APRS doesn't want it. Background jobs on watched slots (roadmap 6f) will share
+//!   it more finely.
 //! - **Transmit:** the UI task keys slot C, then hands a frame to [`AFSK_TX`]; it is played from TX delay's
 //!   flags to the end (the flags cover the key-up), PC12 high meanwhile, and [`AFSK_DONE`] says it's out so the
 //!   UI task unkeys. Receiving pauses while it plays.

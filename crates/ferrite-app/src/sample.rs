@@ -225,6 +225,8 @@ pub struct Sample {
     pager_names: [Cell<Option<crate::pager::PagerName>>; crate::pager::NAMES as usize],
     /// DMR-1: the per-channel table (room for 16 channels in the sample; the flash store has all 4,032).
     dmr: [Cell<Option<crate::dmr::DmrChannel>>; 16],
+    /// DMR-1: the contacts and talkgroups (the flash store has all 256 places).
+    dmr_contacts: [Cell<Option<crate::dmr::DmrContact>>; crate::dmr::DMR_CONTACTS as usize],
     events_read: Cell<u32>,
     /// Events logged since (DTMF heard, [`Sample::log_dtmf`]), newest first, ahead of the sample's.
     logged: Cell<u16>,
@@ -322,6 +324,7 @@ impl Sample {
             acars_own: Cell::new([0; crate::acars::OWN]),
             pager_names: core::array::from_fn(|_| Cell::new(None)),
             dmr: core::array::from_fn(|_| Cell::new(None)),
+            dmr_contacts: core::array::from_fn(|_| Cell::new(None)),
             events_read: Cell::new(0),
             logged: Cell::new(0),
             events_cleared: Cell::new(false),
@@ -746,6 +749,9 @@ impl Data for Sample {
     fn dmr_channel(&self, num: u16) -> Option<crate::dmr::DmrChannel> {
         self.dmr.iter().filter_map(|c| c.get()).find(|d| d.num == num)
     }
+    fn dmr_contact(&self, i: u8) -> Option<crate::dmr::DmrContact> {
+        self.dmr_contacts.get(i as usize)?.get()
+    }
 
     fn request(&self, op: Op) -> bool {
         self.lists_moved(op.lists());
@@ -852,6 +858,19 @@ impl Data for Sample {
             }
             Op::ClearDmrChannel(n) => {
                 if let Some(c) = self.dmr.iter().find(|x| x.get().is_some_and(|e| e.num == n)) {
+                    c.set(None);
+                }
+                true
+            }
+            Op::DmrContact(i, c) => match self.dmr_contacts.get(i as usize) {
+                Some(cell) => {
+                    cell.set(Some(c));
+                    true
+                }
+                None => false,
+            },
+            Op::ClearDmrContact(i) => {
+                if let Some(c) = self.dmr_contacts.get(i as usize) {
                     c.set(None);
                 }
                 true
@@ -1060,6 +1079,7 @@ impl Data for Sample {
                 self.dtmf.iter().for_each(|d| d.set(None));
                 self.dtmf_names.iter().for_each(|d| d.set(Buf::new()));
                 self.dmr.iter().for_each(|d| d.set(None));
+                self.dmr_contacts.iter().for_each(|d| d.set(None));
                 self.events_cleared.set(true);
                 self.heard_cleared.set(true);
                 self.msgs_gone.set(true);

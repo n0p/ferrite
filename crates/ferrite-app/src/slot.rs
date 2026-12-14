@@ -10,7 +10,8 @@ use ufmt::uwrite;
 /// One slot's settings: a VFO's, or a copy of the channel it is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotCfg {
-    /// Index into [`MODES`]: FM (wide), NFM (narrow) or AM; the mode is the bandwidth too (VFO-20).
+    /// Index into [`MODES`]: FM (wide), NFM (narrow), AM, ..., WFM, NAM, DMR or M17; the mode is the bandwidth too
+    /// (VFO-20). DMR and M17 are digital receive modes (see [`mode_digital`]).
     pub mode: u8,
     /// Narrow filter: follows the mode ([`SlotCfg::fold_bw`]); kept for the record's byte and the radio.
     pub narrow: bool,
@@ -95,16 +96,23 @@ impl Default for SlotCfg {
     }
 }
 
-pub const MODES: [&str; 8] = ["FM", "NFM", "AM", "USB", "LSB", "CW", "WFM", "NAM"];
-/// Channels and home VFOs use FM, NFM, AM, NAM and WFM (CHAN-23, VFO-4, BCR-33); USB, LSB and CW are HF mode's.
-pub const SLOT_MODES: usize = 5;
+pub const MODES: [&str; 10] = ["FM", "NFM", "AM", "USB", "LSB", "CW", "WFM", "NAM", "DMR", "M17"];
+/// Channels and home VFOs use FM, NFM, AM, NAM, WFM, DMR and M17 (CHAN-23, VFO-4, BCR-33); USB, LSB and CW are
+/// HF mode's. DMR and M17 join the slot modes so the channel editor, the VFO and the terminal (`slot`, `ch`) can
+/// pick them and validation accepts their bytes; [`PRESET_MODES`] stays the four analog preset modes.
+pub const SLOT_MODES: usize = 7;
 /// BCR-33 (decision 353, as nicFW's tuner channels): wide FM on the SI4732, a broadcast slot anywhere 64-108 MHz.
 pub const WFM: u8 = 6;
 /// Narrow AM (VFO-4.2, decision 447): AM through the narrow receive filter (REG_43 0x4008, as NFM), for 8.33 kHz
 /// airband channels; the airband's default mode. Stored as 7, after WFM; CHIRP calls it NAM too.
 pub const NAM: u8 = 7;
-/// The slot modes in the order the knob steps through them (their stored numbers: WFM after HF's three, NAM last).
-pub const SLOT_MODE_IDS: [u8; SLOT_MODES] = [0, 1, 2, NAM, WFM];
+/// DMR Tier II (DMR-1): a digital receive mode on the BK4829's data route; stored as 8, after NAM.
+pub const DMR: u8 = 8;
+/// M17 (M17-1): a digital receive mode on the BK4829's data route; stored as 9, after DMR.
+pub const M17: u8 = 9;
+/// The slot modes in the order the knob steps through them (their stored numbers: WFM after HF's three, NAM, then
+/// DMR and M17).
+pub const SLOT_MODE_IDS: [u8; SLOT_MODES] = [0, 1, 2, NAM, WFM, DMR, M17];
 
 /// A range preset's modes, in the order the editor steps them (CHAN-23).
 pub const PRESET_MODES: [u8; 4] = [0, 1, 2, NAM];
@@ -119,7 +127,23 @@ pub fn mode_am(m: u8) -> bool {
     m == 2 || m == NAM
 }
 
-/// A mode a slot or channel may have (FM, NFM, AM, NAM, WFM).
+/// A digital receive mode (DMR or M17): the BK4829's data route (route 9, filters off, DATA_25K) and its 4FSK
+/// decoder, and no digital voice to transmit (TX-20).
+pub fn mode_digital(m: u8) -> bool {
+    m == DMR || m == M17
+}
+
+/// The 4FSK decoder a mode listens with, if it is a digital one.
+pub fn mode_decoder(m: u8) -> Option<ferrite_core::msg::DecoderKind> {
+    use ferrite_core::msg::DecoderKind;
+    match m {
+        DMR => Some(DecoderKind::Dmr),
+        M17 => Some(DecoderKind::M17),
+        _ => None,
+    }
+}
+
+/// A mode a slot or channel may have (FM, NFM, AM, NAM, WFM, DMR, M17).
 pub fn slot_mode_ok(m: u8) -> bool {
     SLOT_MODE_IDS.contains(&m)
 }
@@ -508,7 +532,7 @@ impl Item {
             Item::Channel => txt!("Edit this channel: name, zone, number, flags."),
             Item::BatterySave => txt!("Receiver sleep: deeper saves more, hears later."),
             Item::Advanced => txt!("Everything else, in nine groups."),
-            Item::Mode => txt!("FM, NFM, AM, NAM (8.33 kHz). WFM: broadcast RX."),
+            Item::Mode => txt!("FM, NFM, AM, NAM, WFM. DMR, M17: digital RX."),
             Item::BusyLock => txt!("Refuse transmit while the channel is busy."),
             Item::Reverse => txt!("Listen on the repeater's input. Hold *, PTT A."),
         }
@@ -743,6 +767,25 @@ mod tests {
                 assert!(h.as_bytes().len() <= 50, "{:?}: {}", it, h.as_str());
             }
         }
+    }
+
+    #[test]
+    fn digital_modes_and_indices() {
+        use ferrite_core::msg::DecoderKind;
+        assert_eq!(MODES.len(), 10);
+        assert_eq!(MODES[DMR as usize], "DMR");
+        assert_eq!(MODES[M17 as usize], "M17");
+        assert_eq!(SLOT_MODE_IDS, [0, 1, 2, NAM, WFM, DMR, M17]);
+        assert_eq!(PRESET_MODES, [0, 1, 2, NAM], "presets keep the four analog modes");
+        assert!(slot_mode_ok(DMR) && slot_mode_ok(M17));
+        assert!(mode_digital(DMR) && mode_digital(M17) && !mode_digital(0) && !mode_digital(NAM));
+        assert!(!mode_narrow(DMR) && !mode_narrow(M17) && !mode_am(DMR) && !mode_am(M17));
+        assert_eq!(mode_decoder(DMR), Some(DecoderKind::Dmr));
+        assert_eq!(mode_decoder(M17), Some(DecoderKind::M17));
+        assert_eq!(mode_decoder(0), None);
+        let mut c = SlotCfg { mode: DMR, narrow: true, ..DEFAULT_CFG };
+        c.fold_bw();
+        assert_eq!((c.mode, c.narrow), (DMR, false), "digital modes use the wide filter");
     }
 
     #[test]

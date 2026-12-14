@@ -198,6 +198,7 @@ impl Radio {
             person: false,
             confirmed: false,
             am: self.slots[to as usize].am,
+            digital: self.slots[to as usize].digital,
             rx_only: self.slots[to as usize].rx_only,
             busy: false, // the repeater relays what it hears; its own tone gate decides (XB-*)
             hf_si: false,

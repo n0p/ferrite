@@ -277,6 +277,7 @@ impl FakeRadio {
             person: kind == Kind::Voice,
             confirmed: true,
             am: false,
+            digital: false,
             rx_only: false,
             busy: false,
             hf_si: false,

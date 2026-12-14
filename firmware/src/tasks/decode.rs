@@ -8,13 +8,16 @@
 //! - **POCSAG:** asks the Radio task for the pager on slot C's chip modem in Pager mode (DEC-23)
 //!   (DEC-18: APRS's AFSK keeps the slot first); each page it decodes goes through the capcode filter into the
 //!   event log, the inbox and, with popups on, a toast (DEC-4, DEC-7).
+//! - **DMR and M17:** the decoder slot follows the active slot's mode: a DMR or M17 channel or VFO asks the DSP
+//!   task for that 4FSK decoder ([`ferrite_app::App::digi_decoder`]), and its `DATA_RX` in turn puts the BK4829
+//!   on the data route (route 9, filters off, DATA_25K); APRS's AFSK keeps the slot first when it decodes.
 
 use super::dsp::PAGES;
-use crate::chan::RADIO;
+use crate::chan::{DSP, RADIO};
 use crate::store::Store;
 use ferrite_app::data::{Event, Src};
 use ferrite_app::App;
-use ferrite_core::msg::{LiveAll, RadioCmd, SameDecoded};
+use ferrite_core::msg::{DecoderKind, DspCmd, LiveAll, RadioCmd, SameDecoded};
 use ferrite_ui::text::Buf;
 
 pub struct Decode {
@@ -22,15 +25,37 @@ pub struct Decode {
     same: Option<bool>,
     pager: Option<u16>,
     dtmf: Option<bool>,
+    /// The decoder slot last asked for: APRS's AFSK first (DEC-18), else the active slot's DMR/M17 mode, else Off.
+    decoder: DecoderKind,
 }
 
 impl Decode {
     pub const fn new() -> Self {
-        Decode { same: None, pager: None, dtmf: None }
+        Decode { same: None, pager: None, dtmf: None, decoder: DecoderKind::Off }
+    }
+
+    /// The decoder slot wants: APRS keeps it first while decoding (APRS-22, DEC-18); otherwise the active slot's
+    /// mode (DMR or M17: a digital channel or VFO, decoded automatically); off otherwise (and in Low Power Mode or
+    /// HF mode, where [`App::digi_decoder`] is None).
+    fn decoder_wanted(app: &App) -> DecoderKind {
+        if app.aprs_decoding() {
+            DecoderKind::Afsk
+        } else {
+            app.digi_decoder().unwrap_or(DecoderKind::Off)
+        }
+    }
+
+    /// PWR-26.15: the once-a-second turn is due early when the decoder wants to change (a channel or mode switch).
+    pub fn decoder_due(&self, app: &App) -> bool {
+        self.decoder != Self::decoder_wanted(app)
     }
 
     /// One turn of the UI task's loop.
     pub fn poll(&mut self, app: &mut App, store: &Store, live: &LiveAll) {
+        let decoder = Self::decoder_wanted(app);
+        if self.decoder != decoder && DSP.try_send(DspCmd::Decoder(decoder)).is_ok() {
+            self.decoder = decoder;
+        }
         let same = app.same_wanted(); // PWR-24: off in Low Power Mode
         if self.same != Some(same) && RADIO.try_send(RadioCmd::Same(same)).is_ok() {
             self.same = Some(same);

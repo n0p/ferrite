@@ -26,7 +26,7 @@ use ferrite_core::msg::{RadioCmd, SLOTS};
 pub struct SlotChange {
     /// The VFO's frequency (10 Hz).
     pub freq: Option<Freq10>,
-    /// FM, NFM, AM, WFM, NAM (0, 1, 2, 6, 7: CHAN-23).
+    /// FM, NFM, AM, NAM, WFM, DMR or M17 (0, 1, 2, 7, 6, 8, 9: CHAN-23).
     pub mode: Option<u8>,
     /// Low, mid, high (0-2).
     pub power: Option<u8>,
@@ -114,7 +114,7 @@ impl App {
             return Err("no such slot: A, B or C");
         }
         if ch.mode.is_some_and(|m| !crate::slot::slot_mode_ok(m)) {
-            return Err("mode: fm, nfm, am, nam or wfm");
+            return Err("mode: fm, nfm, am, nam, wfm, dmr or m17");
         }
         if let Some(m) = ch.mode.filter(|_| !ch.vfo && ch.freq.is_none() && self.slots[s as usize].on_channel()) {
             let mut c = *self.slots[s as usize].cfg();

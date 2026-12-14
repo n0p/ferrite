@@ -18,7 +18,6 @@
 //! follows 0 5 7 (off by default, APRS-12, APRS-26).
 
 use super::dsp::{Burst, Frame, Heard, AFSK_DONE, AFSK_TX, APRS_RX};
-use crate::chan::DSP;
 use crate::store::Store;
 use ferrite_app::aprs_live::uaprs::kiss;
 use ferrite_app::aprs_live::{Clear, ClearWait, KissQueue, CLEAR_WAIT_MS, FRAME_MAX};
@@ -26,7 +25,7 @@ use ferrite_app::data::{Data, Event, MsgState, Src};
 use ferrite_app::screens::{msgs, transmit};
 use ferrite_app::App;
 use ferrite_core::audio::{burst_push, BURST_MAX};
-use ferrite_core::msg::{DecoderKind, DspCmd, LiveAll};
+use ferrite_core::msg::LiveAll;
 use ferrite_core::txplan;
 use ferrite_ui::text::Buf;
 
@@ -51,7 +50,6 @@ enum Tx {
 }
 
 pub struct Aprs {
-    on: bool,
     last_s: u32,
     tx: Tx,
     /// The frame being sent.
@@ -71,7 +69,7 @@ pub struct Aprs {
 impl Aprs {
     pub fn new() -> Self {
         let params = kiss::Params { tx_delay: TXDELAY_10MS, ..kiss::Params::default() };
-        Aprs { on: false, last_s: u32::MAX, tx: Tx::Idle, frame: Frame { len: 0, txdelay_10ms: 0, fx25: 0, level: 1, b: [0; FRAME_MAX] }, kiss: kiss::Decoder::new(), params, kiss_q: KissQueue::new(), kiss_at: None, access: kiss::Access::default(), clear: ClearWait::default(), seed: 0x2545_F491 }
+        Aprs { last_s: u32::MAX, tx: Tx::Idle, frame: Frame { len: 0, txdelay_10ms: 0, fx25: 0, level: 1, b: [0; FRAME_MAX] }, kiss: kiss::Decoder::new(), params, kiss_q: KissQueue::new(), kiss_at: None, access: kiss::Access::default(), clear: ClearWait::default(), seed: 0x2545_F491 }
     }
 
     /// A byte from the KISS port, the cable or Bluetooth (KISS-6; TERM-2's route on the cable).
@@ -137,7 +135,6 @@ impl Aprs {
         let kiss_on = app.kiss_on(); // PWR-24: none in Low Power Mode. KISS-9: C is the APRS slot meanwhile (`App::aprs_c`)
         let send = app.aprs_sending();
         let paused = app.auto_tx_paused(); // TX-51: HF mode, the scope, the counter, tone search, the satellite screen
-        let decode = app.aprs_decoding(); // APRS-22; HF-6.1: off in HF mode
         // KISS-13: a client's frame doesn't outlive KISS (nor wait in Low Power Mode, PWR-24).
         if !kiss_on {
             self.kiss_q.clear();
@@ -148,9 +145,6 @@ impl Aprs {
             (false, None, Tx::Idle) => Some(now_ms),
             (false, at, _) => at,
         };
-        if decode != self.on && DSP.try_send(DspCmd::Decoder(if decode { DecoderKind::Afsk } else { DecoderKind::Off })).is_ok() {
-            self.on = decode;
-        }
         // Seconds since power-on from the 64-bit count, never going back: `now_ms / 1000` went back to 0 after 49.7
         // days, and our messages being tried (APRS-13.6), a digipeat waiting and the beacon's timer then waited
         // another 49.7 days for the clock to come round (found by fuzz_aprs_clock).

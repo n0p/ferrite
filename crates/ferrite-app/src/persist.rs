@@ -1041,4 +1041,17 @@ mod tests {
         c.restore_state(&mut SliceSource(&v.0), &store);
         assert_eq!(c.active, 0);
     }
+
+    /// A slot's persisted settings keep a DMR or M17 mode (the mode byte) and its narrow clear.
+    #[test]
+    fn slot_cfg_digital_modes_round_trip() {
+        for mode in [crate::slot::DMR, crate::slot::M17] {
+            let c = SlotCfg { mode, narrow: false, ..crate::slot::DEFAULT_CFG };
+            let bytes = saved(&c);
+            let mut d = crate::slot::DEFAULT_CFG;
+            d.load(&mut SliceSource(&bytes));
+            assert_eq!((d.mode, d.narrow), (mode, false));
+            assert_eq!(d, c);
+        }
+    }
 }

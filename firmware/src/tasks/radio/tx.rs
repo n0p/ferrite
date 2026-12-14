@@ -171,6 +171,7 @@ impl Radio {
             person: data.is_none(),
             confirmed, // only the emergency prompt's second PTT (TX-3, TX-35)
             am: if home { self.slots[s].am } else { self.hf.is_some_and(|h| h.mode == 2) },
+            digital: home && self.slots[s].digital,
             rx_only: home && self.slots[s].rx_only,
             busy: home && self.slots[s].busy && self.live.slots[s].carrier, // SQL-13.1: a carrier, not level 0 or monitor
             hf_si: hf.is_some_and(|h| h.is_none_or(|h| h.si)),

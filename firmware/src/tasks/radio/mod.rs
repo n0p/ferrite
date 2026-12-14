@@ -177,6 +177,8 @@ struct SlotRx {
     sq: u8,
     /// AM (Param::Mode 2): receive only (TX-20).
     am: bool,
+    /// Digital receive mode (Param::Mode 8 DMR, 9 M17): data route and decoder, voice PTT refused.
+    digital: bool,
     /// Tail elimination on receive (TONE-6, [`Param::Tail`] bit 0): with no receive tone, the 55 Hz tail mutes.
     rx_tail: bool,
     /// Busy lockout (TX-21) and a receive-only channel (CHAN-4): the Radio task refuses key-ups too (TX audit F11).
@@ -185,7 +187,7 @@ struct SlotRx {
 }
 
 impl SlotRx {
-    const DEFAULT: SlotRx = SlotRx { freq: DEFAULT, narrow: false, rx_tone: 0, clar: 0, sq: 3, am: false, rx_tail: false, busy: false, rx_only: false };
+    const DEFAULT: SlotRx = SlotRx { freq: DEFAULT, narrow: false, rx_tone: 0, clar: 0, sq: 3, am: false, digital: false, rx_tail: false, busy: false, rx_only: false };
 
     /// The slot's audio opens (WATCH-3): squelch `open` and its tone heard; a tone channel goes quiet when its tone
     /// stops (the tail's phase shift or turn-off code ends it, TONE-6); with no tone and receive tail on, the 55 Hz

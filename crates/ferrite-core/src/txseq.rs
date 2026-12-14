@@ -39,6 +39,8 @@ pub struct Req {
     pub confirmed: bool,
     /// The slot is in AM (HF mode's AM on chip 1 too).
     pub am: bool,
+    /// The slot is in a digital receive mode (DMR or M17): a voice key-up is refused, a data key-up still keys.
+    pub digital: bool,
     /// The slot is on a receive-only channel (CHAN-4; TX audit F11: the Radio task's own copy of the flag).
     pub rx_only: bool,
     /// Busy lockout is on for the slot and its squelch is open (TX-21).
@@ -159,6 +161,9 @@ impl TxSeq {
         }
         if r.am {
             return Err(Refusal::AmRxOnly);
+        }
+        if r.digital && r.kind == Kind::Voice {
+            return Err(Refusal::DigitalRxOnly);
         }
         if r.si_on {
             return Err(Refusal::Broadcast);
@@ -370,6 +375,7 @@ mod tests {
             person: true,
             confirmed: false,
             am: false,
+            digital: false,
             rx_only: false,
             busy: false,
             hf_si: false,
@@ -438,6 +444,8 @@ mod tests {
         assert_eq!(t.check(&ok, &p, 0), Ok(()));
         assert_eq!(t.check(&Req { am: true, ..ok }, &p, 0), Err(Refusal::AmRxOnly));
         // TX audit F11: the UI's refusals made again in the Radio task (TX-20.1, TX-21, TX-24, HF-24, CHAN-4).
+        assert_eq!(t.check(&Req { digital: true, ..ok }, &p, 0), Err(Refusal::DigitalRxOnly));
+        assert_eq!(t.check(&Req { digital: true, kind: Kind::Data, ..ok }, &p, 0), Ok(()), "data still keys");
         assert_eq!(t.check(&Req { rx_only: true, ..ok }, &p, 0), Err(Refusal::RxOnlyChannel));
         assert_eq!(t.check(&Req { busy: true, ..ok }, &p, 0), Err(Refusal::Busy));
         assert_eq!(t.check(&Req { hf_si: true, ..req(mhz(28) + 40_000) }, &p, 0), Err(Refusal::ReceiveOnlyHere));

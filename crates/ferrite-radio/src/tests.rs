@@ -28,6 +28,7 @@ fn req(tx: Freq10, rx: Freq10) -> Req {
         person: true,
         confirmed: false,
         am: false,
+        digital: false,
         rx_only: false,
         busy: false,
         hf_si: false,

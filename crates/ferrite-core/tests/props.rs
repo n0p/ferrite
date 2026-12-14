@@ -535,6 +535,7 @@ mod tx {
                         person: true,
                         confirmed: false,
                         am: bad == 1,
+                        digital: false,
                         rx_only: bad == 2,
                         busy: bad == 3,
                         hf_si: bad == 4,

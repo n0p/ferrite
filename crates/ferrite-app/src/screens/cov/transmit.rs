@@ -7,7 +7,7 @@ use ferrite_core::freq::mhz;
 use ferrite_core::msg::TxLive;
 use ferrite_core::txplan::Refusal;
 
-const ALL: [Refusal; 19] = [
+const ALL: [Refusal; 20] = [
     Refusal::OutOfBand,
     Refusal::NotCalibrated,
     Refusal::RxOnlyChannel,
@@ -27,6 +27,7 @@ const ALL: [Refusal; 19] = [
     Refusal::Hot,
     Refusal::Broadcast,
     Refusal::Cable,
+    Refusal::DigitalRxOnly,
 ];
 
 fn refused(t: &mut T, why: Refusal) {

@@ -171,6 +171,9 @@ pub enum Refusal {
     Broadcast,
     /// TX-52: Console is connected over the cable (a link session there): the radio's own PTT doesn't key.
     Cable,
+    /// The slot is in a digital receive mode (DMR or M17): no digital voice modulator (TX-20); a data key-up (the
+    /// SMS screen's short message) still keys.
+    DigitalRxOnly,
 }
 
 /// TX-37: a pair is allowed only when RX and TX need the band relay in the same state.

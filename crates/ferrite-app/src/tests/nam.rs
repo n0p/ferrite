@@ -52,7 +52,7 @@ fn knob_on_833_lands_on_channels() {
 /// to NAM in every region (and before one is chosen); other bands are unchanged.
 #[test]
 fn nam_mode_and_airband_default() {
-    assert_eq!(SLOT_MODE_IDS, [0, 1, 2, NAM, crate::slot::WFM]);
+    assert_eq!(SLOT_MODE_IDS, [0, 1, 2, NAM, crate::slot::WFM, crate::slot::DMR, crate::slot::M17]);
     assert_eq!(crate::slot::MODES[NAM as usize], "NAM");
     assert!(mode_am(NAM) && mode_narrow(NAM));
     assert!(mode_am(2) && !mode_narrow(2), "AM keeps the wide filter");

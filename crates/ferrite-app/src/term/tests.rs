@@ -351,7 +351,7 @@ fn small() {
 
 use crate::chan::{ChanWrite, Name, FLAG_APRS, FLAG_RX_ONLY, FLAG_SKIP};
 use crate::data::{Data, Op, RangePreset, ZoneCfg};
-use crate::slot::{SlotCfg, CTCSS, DCS, DCS_FLAG, DCS_INV, DEFAULT_CFG};
+use crate::slot::{SlotCfg, CTCSS, DCS, DCS_FLAG, DCS_INV, DEFAULT_CFG, DMR, M17};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -680,6 +680,36 @@ fn command_channels() {
     let n = r.store.count();
     r.cmd(&std::format!("clear channels {n}"));
     assert_eq!(r.store.count(), 0);
+}
+
+/// DMR and M17 channels from the terminal's real command path: `ch N mode DMR/M17`, a whole channel line written
+/// and shown back, narrow clear, refused on HF; `slot A dmr/m17` sets the slot mode as the keypad does.
+#[test]
+fn command_digital_channel_modes() {
+    let mut r = Rig::main();
+    r.cmd("ch 12 mode DMR");
+    let c = r.store.by_num(11).expect("channel 12").0;
+    assert_eq!((c.cfg.mode, c.cfg.narrow), (DMR, false));
+    r.cmd("ch 12");
+    assert!(r.bottom().contains("mode=DMR"), "{}", r.bottom());
+    r.cmd("ch 302 \"M17 call\" 446.5 mode=M17");
+    let c = r.store.by_num(301).expect("made").0;
+    assert_eq!((c.rx, c.cfg.mode, c.cfg.narrow), (44_650_000, M17, false));
+    r.cmd("ch 302");
+    assert!(r.bottom().starts_with("ch 302 \"M17 call\" 446.50000 offset=simplex mode=M17"), "{}", r.bottom());
+    // A whole channel line written and read back in the dump.
+    assert!(dump(&r.app, &r.store, &r.dev).iter().any(|l| l.contains("mode=M17")));
+    // HF refuses the digital modes.
+    r.cmd("ch 12 rx 7");
+    assert!(r.bottom().contains("an HF channel is AM, USB, LSB or CW"), "{}", r.bottom());
+    // The slot command accepts dmr and m17 through the real path.
+    r.cmd("slot A dmr");
+    let out = r.bottom();
+    assert!(out.trim_start().starts_with("A* vfo ") && out.contains("mode=DMR"), "{out:?}");
+    assert_eq!(r.app.slot_state(0).mode, DMR);
+    r.cmd("slot A m17");
+    assert!(r.bottom().contains("mode=M17"), "{}", r.bottom());
+    assert_eq!(r.app.slot_state(0).mode, M17);
 }
 
 /// Help and the changed settings on the console.

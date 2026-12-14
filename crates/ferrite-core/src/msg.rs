@@ -357,7 +357,8 @@ pub struct SameDecoded {
 /// To the DSP task: which decoder runs in the shared slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DspCmd {
-    /// What the APRS task wants in the decoder slot (AFSK or off).
+    /// What the UI task wants in the decoder slot: APRS's AFSK first when it decodes (APRS-22, DEC-18), else the
+    /// active slot's DMR/M17 digital mode, else off.
     Decoder(DecoderKind),
     /// LINK-13.4: receive audio wanted for the PC (the cable's session listens): the capture runs for it too, and
     /// the DSP task sends its blocks. The `AUDIO` request's mode: 0 off, 1 the 12 kHz µ-law stream, 2 or 3 the bench's

@@ -114,4 +114,8 @@ fn mode_editor_shows_widths() {
     t.shows("NAM \u{b7} 8.33 kHz"); // VFO-4.1, VFO-4.2
     t.knob(1);
     t.shows("WFM \u{b7} broadcast");
+    t.knob(1);
+    t.shows("DMR \u{b7} digital");
+    t.knob(1);
+    t.shows("M17 \u{b7} digital");
 }

@@ -710,6 +710,7 @@ impl Sim {
             person: !matches!(how, Key::Beacon | Key::Crossband),
             confirmed: false,
             am: false,
+            digital: false,
             rx_only: false,
             busy: false,
             hf_si: false,

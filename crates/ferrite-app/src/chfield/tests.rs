@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::chan::channel;
-use crate::slot::{DEFAULT_CFG, SQ_GLOBAL};
+use crate::slot::{DEFAULT_CFG, DMR, M17, NAM, SQ_GLOBAL};
 
 const CX: Ctx<'static> = Ctx { zones: 3, region: None, room: &crate::chfield::any_room };
 
@@ -193,6 +193,29 @@ fn name_typed() {
     ChField::Name.change(&mut c, &mut None, Op::Typed(b"Club {2m}"), CX).unwrap();
     assert_eq!(c.name(), b"Club -2m-");
     assert_eq!(step(ChField::Name, c, 1).unwrap(), c, "the knob leaves a name");
+}
+
+/// CHAN-32, CHAN-23: DMR and M17 are channel modes on VHF/UHF, with the wide filter; the Mode step reaches them
+/// and wraps on to FM; an HF channel refuses them.
+#[test]
+fn digital_channel_modes() {
+    let mut c = ch(mhz(146) + 52_000);
+    c.cfg.mode = 0;
+    c.cfg.narrow = false;
+    let mut seen = std::vec::Vec::new();
+    for _ in 0..6 {
+        c = step(ChField::It(Item::Mode), c, 1).unwrap();
+        seen.push(c.cfg.mode);
+    }
+    assert_eq!(seen, [1, 2, NAM, crate::slot::WFM, DMR, M17]);
+    assert_eq!((c.cfg.mode, c.cfg.narrow), (M17, false), "digital modes use the wide filter");
+    let back = step(ChField::It(Item::Mode), c, 1).unwrap();
+    assert_eq!(back.cfg.mode, 0, "wraps to FM");
+    let mut h = ch(mhz(28) + 40_000);
+    h.cfg.mode = DMR;
+    assert_eq!(check_edit(&h), Err(Refusal::HfMode), "DMR is not an HF channel mode");
+    h.cfg.mode = M17;
+    assert_eq!(check_edit(&h), Err(Refusal::HfMode), "nor M17");
 }
 
 /// CHAN-32, CHAN-26, CHAN-23: an HF channel is HF mode's mode, simplex below 18 MHz; USB, LSB and CW only below 64 MHz.
