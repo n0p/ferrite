@@ -86,7 +86,7 @@ pub const UNDO_MS: u32 = 5000;
 /// BOOT-19 (decision 469): the tools that open again at power on, in MENU 0 3's order; [`Settings::resume_tool`]
 /// is 1 + the index. Crossband comes back at its ready screen, not running (opening it never starts it), so
 /// nothing transmits on its own at power on.
-pub const TOOLS: [Dest; 8] = [
+pub const TOOLS: [Dest; 10] = [
     Dest::BandScope,
     Dest::Counter,
     Dest::HfMode,
@@ -95,6 +95,8 @@ pub const TOOLS: [Dest; 8] = [
     Dest::Satellites,
     Dest::Sstv,
     Dest::Acars,
+    Dest::M17,
+    Dest::Dmr,
 ];
 /// [`App`]'s VOX flags (`vox_bits`).
 const VOX_REFUSED: u8 = 1;
@@ -1230,6 +1232,8 @@ impl App {
             Screen::Sat(_) => 5,
             Screen::Sstv(_) => 6,
             Screen::Acars(_) => 7,
+            Screen::M17(_) => 8,
+            Screen::Dmr(_) => 9,
             _ => return 0,
         };
         i + 1

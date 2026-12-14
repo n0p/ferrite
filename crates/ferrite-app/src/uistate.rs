@@ -777,6 +777,10 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::Sat(s) => sat_lines(app, &s, d),
         Screen::Sstv(s) => sstv_lines(app, cx, &s, d),
         Screen::Acars(a) => acars_lines(app, cx, &a, d),
+        Screen::M17(m) => m17_lines(cx, &m, d),
+        Screen::Dmr(m) => dmr_lines(cx, &m, d),
+        Screen::DmrSetup(s) => dmr_setup_lines(app, &s, d),
+        Screen::Sms(s) => sms_lines(app, cx, &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
             if let Some(l) = d.ln() {
@@ -1024,6 +1028,102 @@ fn acars_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::acars::Acars
             }
             kq(l, "airport", b.as_bytes());
         }
+    }
+}
+
+/// M17 (chapter 28b, M17-1; B27): `m17 src="VE7XYZ" dst="CALL" kind="packet" flags=6 conf=87 frames=12 at=4
+/// sms=2 pending=0`: the last frame the decoder heard (its source and destination as text, its kind and its
+/// flags), the mean confidence in percent, the frames since power-on, the seconds since it came, and the ring's
+/// M17 messages (how many, how many wait to go).
+fn m17_lines<S: ChannelStore>(cx: &Cx<S>, _: &screens::m17::M17, d: &mut Desc) {
+    use ferrite_core::msg::SmsEntry;
+    let m = &cx.live.digi.m17;
+    let ring = &cx.live.digi.sms;
+    let of = |e: &SmsEntry| e.mode == SmsEntry::M17;
+    let n = (0..ring.len()).filter(|&i| ring.get(i).is_some_and(of)).count();
+    let pending = (0..ring.len()).filter(|&i| ring.get(i).is_some_and(|e| of(e) && e.pending())).count();
+    let Some(l) = d.ln() else { return };
+    l.push(b"m17");
+    kq(l, "src", m.src.as_str().as_bytes());
+    kq(l, "dst", m.dst.as_str().as_bytes());
+    kq(l, "kind", m.kind_name().as_bytes());
+    kns(l, "flags conf frames at sms pending", &[m.flags as u32, m.confidence as u32 * 100 / 255, m.frames as u32, m.at as u32, n as u32, pending as u32]);
+}
+
+/// DMR (chapter 28b, DMR-1; B28): `dmr cc=1 ts=2 tg=9 src=1234 kind="SMS" conf=90 fixed=3 bursts=7 at=2 sms=1
+/// pending=0`: the last burst (its colour code and timeslot, its talkgroup and source, its kind), the confidence
+/// in percent, the bits put right, the bursts since power-on, the seconds since it came, and the ring's DMR
+/// messages.
+fn dmr_lines<S: ChannelStore>(cx: &Cx<S>, _: &screens::dmr::Dmr, d: &mut Desc) {
+    use ferrite_core::msg::{SmsEntry, DMR_KINDS};
+    let m = &cx.live.digi.dmr;
+    let ring = &cx.live.digi.sms;
+    let of = |e: &SmsEntry| e.mode == SmsEntry::DMR;
+    let n = (0..ring.len()).filter(|&i| ring.get(i).is_some_and(of)).count();
+    let pending = (0..ring.len()).filter(|&i| ring.get(i).is_some_and(|e| of(e) && e.pending())).count();
+    let Some(l) = d.ln() else { return };
+    l.push(b"dmr");
+    kns(l, "cc ts tg src", &[m.cc as u32, m.slot as u32, m.tg, m.src]);
+    kq(l, "kind", DMR_KINDS[(m.kind as usize) % DMR_KINDS.len()].as_bytes());
+    kns(l, "conf fixed bursts at sms pending", &[m.confidence as u32 * 100 / 255, m.fixed as u32, m.bursts as u32, m.at as u32, n as u32, pending as u32]);
+}
+
+/// DMR's settings page (chapter 28b, D26): `dmrsetup row=1 id=1234567 cc=1 ts=1 tg=9` — the cell picked and the
+/// four values a channel works with.
+fn dmr_setup_lines(app: &App, s: &screens::dmr::DmrSetup, d: &mut Desc) {
+    let Some(l) = d.ln() else { return };
+    let c = &app.set;
+    l.push(b"dmrsetup");
+    kns(l, "row id cc ts tg", &[s.row.min(3) as u32, c.dmr_id, c.dmr_cc as u32, c.dmr_ts as u32, c.dmr_tg]);
+}
+
+/// The short messages (chapter 28b, M17-1, DMR-1; C20, C21): `sms mode="M17" page="list" n=3 sel=1` and a `row`
+/// per message (its source and its text, a dot on one that waits to go); on a message `from`, `at`, `pending`,
+/// `cut` and its `text`; writing one, its `to` and the `text` written so far.
+fn sms_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::sms::Sms, d: &mut Desc) {
+    let ring = &cx.live.digi.sms;
+    let nth = |k: u16| (0..ring.len()).filter(|&i| ring.get(i).is_some_and(|e| e.mode == s.mode)).nth(k as usize);
+    let page: &[u8] = match s.page {
+        screens::sms::READ => b"read",
+        screens::sms::COMPOSE => b"compose",
+        _ => b"list",
+    };
+    let n = (0..ring.len()).filter(|&i| ring.get(i).is_some_and(|e| e.mode == s.mode)).count() as u32;
+    if let Some(l) = d.ln() {
+        l.push(b"sms");
+        kq(l, "mode", screens::sms::Sms::mode_name(s.mode).as_bytes());
+        kq(l, "page", page);
+        kns(l, "n sel", &[n, s.cur.sel as u32]);
+        match s.page {
+            screens::sms::READ => {
+                if let Some(e) = nth(s.cur.sel).and_then(|i| ring.get(i)) {
+                    let mut from = Buf::<16>::new();
+                    screens::sms::Sms::from_text(e, &mut from);
+                    let mut text = Buf::<{ ferrite_core::msg::SMS_TEXT }>::new();
+                    screens::sms::Sms::text(e, &mut text);
+                    kq(l, "from", from.as_bytes());
+                    kns(l, "at len pending cut", &[e.at as u32, e.len as u32, e.pending() as u32, e.cut() as u32]);
+                    kq(l, "text", text.as_bytes());
+                }
+            }
+            screens::sms::COMPOSE => {
+                kq(l, "to", s.destination(app).as_bytes());
+                kq(l, "text", app.text.as_bytes());
+            }
+            _ => {}
+        }
+    }
+    if s.page != screens::sms::LIST {
+        return;
+    }
+    // The list's rows: the source and the text, newest first, a dot on one written here that waits to go.
+    for k in 0..n as u16 {
+        let Some(e) = nth(k).and_then(|i| ring.get(i)) else { break };
+        let mut from = Buf::<16>::new();
+        let mut text = Buf::<{ ferrite_core::msg::SMS_TEXT }>::new();
+        screens::sms::Sms::from_text(e, &mut from);
+        screens::sms::Sms::text(e, &mut text);
+        row(d, k as u8 + 1, from.as_bytes(), text.as_bytes(), k == s.cur.sel, e.pending(), false);
     }
 }
 
@@ -1558,6 +1658,10 @@ pub fn id(s: Screen) -> &'static str {
         Screen::SmartBeacon(_) => "SmartBeacon",
         Screen::Dtmf(_) => "Dtmf",
         Screen::Sat(s) => screens::sat::page_id(&s),
+        Screen::M17(_) => "M17",
+        Screen::Dmr(_) => "Dmr",
+        Screen::DmrSetup(_) => "DmrSetup",
+        Screen::Sms(_) => "Sms",
     }
 }
 

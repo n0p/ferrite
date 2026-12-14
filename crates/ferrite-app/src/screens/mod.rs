@@ -56,6 +56,7 @@ pub mod browse;
 pub mod chedit;
 pub mod coming;
 pub mod confirm;
+pub mod dmr;
 pub mod dtmf;
 pub mod edit;
 pub mod entry;
@@ -73,6 +74,7 @@ pub mod link;
 pub(crate) mod lists;
 pub mod log;
 pub mod lowpower;
+pub mod m17;
 pub mod msgs;
 pub mod nav;
 pub mod opts;
@@ -96,6 +98,7 @@ pub mod scope;
 pub mod setup;
 pub(crate) mod shared;
 pub mod shortcut;
+pub mod sms;
 pub mod squelch;
 pub mod status;
 pub(crate) mod table;
@@ -195,6 +198,13 @@ pub enum Screen {
     Sstv(sstv::Sstv),
     /// ACARS messages (chapter 27b, on trial).
     Acars(acars::Acars),
+    /// M17 (chapter 28b, MENU 0 3 9): the last frame's card.
+    M17(m17::M17),
+    /// DMR (chapter 28b, MENU 0 3 10): the last burst's card, and its settings page.
+    Dmr(dmr::Dmr),
+    DmrSetup(dmr::DmrSetup),
+    /// The short messages kept for either digital mode (C20, C21): the list, one read, one written.
+    Sms(sms::Sms),
 }
 
 /// Runs `$e` with `$s` bound to the screen's state: the one place that lists every variant.
@@ -260,6 +270,10 @@ macro_rules! each {
             Screen::Sat($s) => $e,
             Screen::Sstv($s) => $e,
             Screen::Acars($s) => $e,
+            Screen::M17($s) => $e,
+            Screen::Dmr($s) => $e,
+            Screen::DmrSetup($s) => $e,
+            Screen::Sms($s) => $e,
         }
     };
 }

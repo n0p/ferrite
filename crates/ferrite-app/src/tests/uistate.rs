@@ -627,3 +627,86 @@ fn gps_icon_follows_the_setting_at_once() {
         assert!(l.contains(&std::format!("\"{row}\"")), "{l}");
     }
 }
+
+/// Chapter 28b (M17-1, M17-2, DMR-1): the two cards and the messages read back as they are drawn — the last
+/// frame's and burst's values, and the list's rows, newest first, with the mark a message written here carries
+/// (it waits to go; nothing was sent). The text on the panel is checked too (LINK-19.5), so the readback and the
+/// drawing can't disagree.
+#[test]
+fn digital_cards_and_messages() {
+    use ferrite_core::decoders::Callsign;
+    use ferrite_core::msg::{DmrLive, M17Live, SmsEntry};
+    let mut t = T::new();
+    // An M17 address as the decoder gives it: "VE7ABC" in the 40-symbol alphabet, last character first.
+    let addr = {
+        let digit = |c: char| -> u64 {
+            match c {
+                ' ' => 0,
+                'A'..='Z' => c as u64 - 64,
+                '0'..='9' => c as u64 - 48 + 27,
+                '-' => 37,
+                '/' => 38,
+                _ => 39,
+            }
+        };
+        let mut v = 0u64;
+        for c in "VE7ABC".chars().rev() {
+            v = v * 40 + digit(c);
+        }
+        let b = v.to_be_bytes();
+        Callsign::of(&[b[2], b[3], b[4], b[5], b[6], b[7]])
+    };
+    t.live.digi.m17 = M17Live { frames: 3, kind: 2, flags: M17Live::SMS, src: addr, dst: addr, confidence: 200, number: 0, at: 4 };
+    let mut e = SmsEntry::new(SmsEntry::M17, SmsEntry::PENDING, 8, b"QSL de VE7ABC");
+    e.from = addr;
+    t.live.digi.sms.push(e);
+    let _ = DmrLive::default();
+    t.open(Dest::M17);
+    t.wait(200);
+    let v = ui(&t);
+    let card = find(&v, "m17 ");
+    assert!(card.contains("src=\"VE7ABC\"") && card.contains("kind=\"packet\""), "{card}");
+    assert!(card.contains("conf=78") && card.contains("frames=3") && card.contains("sms=1"), "{card}");
+    // The panel's own text: the card's heading and its rows, as drawn
+    let d = ui_texts(&mut t, true);
+    let t_lines: std::vec::Vec<&std::string::String> = d.iter().filter(|l| l.starts_with("t ")).collect();
+    assert!(t_lines.iter().any(|l| l.contains("M17")), "{t_lines:#?}");
+    assert!(t_lines.iter().any(|l| l.contains("VE7ABC")), "{t_lines:#?}");
+    assert!(t_lines.iter().any(|l| l.contains("packet")), "{t_lines:#?}");
+    // The messages: a row per message, the dot on the one that waits to go
+    t.open(Dest::M17Sms);
+    t.wait(200);
+    let v = ui(&t);
+    let s = find(&v, "sms ");
+    assert!(s.contains("mode=\"M17\"") && s.contains("page=\"list\"") && s.contains("n=1"), "{s}");
+    let rows: std::vec::Vec<&std::string::String> = v.iter().filter(|l| l.starts_with("row ")).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("\"VE7ABC\"") && rows[0].contains("\"QSL de VE7ABC\"") && rows[0].contains(" dot"), "{:?}", rows[0]);
+    // Read: from, when and the mark; never "sent"
+    t.tap(Key::Menu);
+    t.wait(100);
+    let v = ui(&t);
+    let s = find(&v, "sms ");
+    assert!(s.contains("page=\"read\"") && s.contains("from=\"VE7ABC\"") && s.contains("pending=1"), "{s}");
+    let d = ui_texts(&mut t, true);
+    assert!(d.iter().any(|l| l.starts_with("t ") && l.contains("TX pending")), "the mark as drawn: {d:#?}");
+    assert!(!d.iter().any(|l| l.contains("Sent")), "a pending message never reads as sent");
+    // DMR's card, from the snapshot
+    t.live.digi.dmr = DmrLive { bursts: 2, cc: 5, slot: 1, kind: 2, confidence: 51, fixed: 0, tg: 12_345, src: 1_234_567, at: 9 };
+    t.open(Dest::Dmr);
+    t.wait(200);
+    let v = ui(&t);
+    let card = find(&v, "dmr ");
+    assert!(card.contains("cc=5") && card.contains("ts=1") && card.contains("tg=12345"), "{card}");
+    assert!(card.contains("src=1234567") && card.contains("kind=\"voice\"") && card.contains("bursts=2"), "{card}");
+    // Its settings page, the four values a channel works with
+    t.app.settings_mut().dmr_id = 1_234_567;
+    t.app.settings_mut().dmr_cc = 9;
+    t.app.settings_mut().dmr_ts = 2;
+    t.app.settings_mut().dmr_tg = 4242;
+    t.open(Dest::DmrSetup);
+    t.wait(200);
+    let v = ui(&t);
+    let s = find(&v, "dmrsetup ");
+    assert!(s.contains("row=0") && s.contains("id=1234567") && s.contains("cc=9") && s.contains("ts=2") && s.contains("tg=4242"), "{s}");
+}

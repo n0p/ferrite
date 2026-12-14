@@ -1088,12 +1088,16 @@ impl StatusBar {
         }
         if self.inbox > 0 {
             let c = if self.alert { RED } else { SUB };
-            lcd.fill(x, y0, 14, y1, BG);
-            envelope(lcd, x, 5, c);
-            x += 14;
             let w = text4_width(count.as_bytes(), &UI_12B);
-            field(lcd, x, w, y0, y1, base, count.as_bytes(), &st(&UI_12B, if self.alert { RED } else { TEXT }, BG, Align::Left));
-            x += w;
+            // SBAR-3: the marks come in order; the unread count is the last that can give way, so the left half
+            // never draws past its 98 px (keypad locked, speaker mic, scan and watch all on overflowed it).
+            if x + 14 + w <= x_end {
+                lcd.fill(x, y0, 14, y1, BG);
+                envelope(lcd, x, 5, c);
+                x += 14;
+                field(lcd, x, w, y0, y1, base, count.as_bytes(), &st(&UI_12B, if self.alert { RED } else { TEXT }, BG, Align::Left));
+                x += w;
+            }
         }
         if self.alerts_paused {
             lcd.fill(x, y0, gap, y1, BG);

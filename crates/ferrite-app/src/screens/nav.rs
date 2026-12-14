@@ -116,6 +116,10 @@ pub enum Dest {
     Sstv,
     /// B26: ACARS messages (MENU 0 3 8; on trial).
     Acars,
+    /// B27: M17 (MENU 0 3 9, chapter 28b).
+    M17,
+    /// B28: DMR (MENU 0 3 10, chapter 28b).
+    Dmr,
     /// B15: frequency counter (MENU 0 3 2).
     Counter,
     /// B17: an alert (SAME, DSC distress).
@@ -160,6 +164,10 @@ pub enum Dest {
     GpsPosition,
     /// C18: HF recent frequencies.
     HfRecent,
+    /// C20: the M17 short messages (chapter 28b, M17-1).
+    M17Sms,
+    /// C21: the DMR short messages (chapter 28b, DMR-1).
+    DmrSms,
 
     // ---- D: system and modes ----
     /// D1: quick settings (MENU).
@@ -196,6 +204,8 @@ pub enum Dest {
     Mailbox,
     /// D25: finish the update in Ferrite Console (UPD-16: the chip holds another layout's data).
     FinishUpdate,
+    /// D26: DMR's settings (ID, colour code, timeslot, talkgroup; chapter 28b).
+    DmrSetup,
 }
 
 // By hand: `mix_variants!`'s match of every variant built a jump table (+60 B); only five carry fields, and a
@@ -258,6 +268,8 @@ impl Dest {
             Satellites => ("Satellites", "28a", "B22"),
             Sstv => ("SSTV", "27a", "B25"),
             Acars => ("ACARS", "27b", "B26"),
+            M17 => ("M17", "28b", "B27"),
+            Dmr => ("DMR", "28b", "B28"),
             Counter => ("Frequency counter", "22", "B15"),
             Alert => ("Alert", "23", "B17"),
             Crossband => ("Crossband repeater", "19", "B18"),
@@ -279,6 +291,8 @@ impl Dest {
             WaypointGo => ("Go to waypoint", "28", "C15"),
             GpsPosition => ("GPS position", "28", "C16"),
             HfRecent => ("HF recent", "20a", "C18"),
+            M17Sms => ("M17 messages", "28b", "C20"),
+            DmrSms => ("DMR messages", "28b", "C21"),
             Quick => ("Quick", "11", "D1"),
             Advanced => ("More", "11", "D2"),
             Group(_) => ("Settings group", "11", "D3"),
@@ -296,6 +310,7 @@ impl Dest {
             EmptyBattery => ("Empty battery", "33", "D23"),
             Mailbox => ("Mailbox", "38", "D24"),
             FinishUpdate => ("Finish the update", "30", "D25"),
+            DmrSetup => ("DMR settings", "28b", "D26"),
         }
     }
 
@@ -336,7 +351,7 @@ impl Dest {
 }
 
 /// Every destination once (groups and lists by one example each), for tests and the screen inventory.
-pub const ALL: [Dest; 74] = {
+pub const ALL: [Dest; 79] = {
     use Dest::*;
     [
         Entry(1), ChannelEdit, Value(Item::Squelch), Tones, Text(super::text::TextFor::Callsign), PositionEntry, SaveChannel, AddRepeater, RangePreset,
@@ -347,12 +362,15 @@ pub const ALL: [Dest; 74] = {
         Advanced, Group(5), Sub(9, 1), Status, About, Calibration, KeyTest, AdvSquelch, SsbConfirm, SsbPatch,
         LinkStatus, WriteProgress, PowerOff, EmptyBattery, Mailbox,
         Group(1), Sub(4, 2), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, Acars, AprsTraffic, SmartBeacon,
+        // Chapter 28b's digital modes, at the end so every screen before them keeps its place in the jump list (and
+        // its golden).
+        M17, Dmr, M17Sms, DmrSms, DmrSetup,
     ]
 };
 
 /// MENU 0 paths that open a screen or a third-level list (manual Appendix A). Every other path
 /// is a plain value, edited in its group's list.
-pub const MENU0: [(&[u8], Dest); 60] = [
+pub const MENU0: [(&[u8], Dest); 62] = [
     (&[1, 6], Dest::Sub(1, 6)),
     (&[1, 4], Dest::RangePresets),
     (&[1, 5], Dest::SkipList),
@@ -369,6 +387,8 @@ pub const MENU0: [(&[u8], Dest); 60] = [
     (&[3, 6], Dest::Satellites), // SAT-1
     (&[3, 7], Dest::Sstv), // SSTV-1
     (&[3, 8], Dest::Acars), // ACARS-1
+    (&[3, 9], Dest::M17), // M17-1: chapter 28b
+    (&[3, 10], Dest::Dmr), // DMR-1: chapter 28b
     (&[4, 1], Dest::EventLog),
     (&[4, 2], Dest::Sub(4, 2)),
     (&[4, 2, 1], Dest::Pages), // DEC-22
@@ -512,6 +532,18 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::Satellites => sat::open(app),
         Dest::Sstv => super::sstv::open(app),
         Dest::Acars => super::acars::open(app),
+        // Chapter 28b: the two digital modes' cards, their messages and DMR's settings.
+        Dest::M17 => Screen::M17(super::m17::M17),
+        Dest::Dmr => Screen::Dmr(super::dmr::Dmr),
+        Dest::M17Sms => {
+            app.text.clear(); // the App's one text buffer, as compose's (the SMS writing uses it)
+            Screen::Sms(super::sms::Sms::list(ferrite_core::msg::SmsEntry::M17))
+        }
+        Dest::DmrSms => {
+            app.text.clear();
+            Screen::Sms(super::sms::Sms::list(ferrite_core::msg::SmsEntry::DMR))
+        }
+        Dest::DmrSetup => Screen::DmrSetup(super::dmr::DmrSetup { row: 0 }),
         Dest::Alert => Screen::Alert(super::alert::Alert { silenced: false }),
         // Every destination has its own screen now; a new one shows the placeholder until it is built.
         #[allow(unreachable_patterns)]

@@ -42,6 +42,10 @@ pub enum Of {
     MsgEnded,
     /// Any other message selected (one to us, or ours acked or rejected): Delete first (APRS-46.1).
     Msg,
+    /// M17's card and messages (chapter 28b, M17-1).
+    M17,
+    /// DMR's card and messages (chapter 28b, DMR-1).
+    Dmr,
 }
 
 crate::screens::shared::mix_enum!(Of);
@@ -100,6 +104,9 @@ pub(crate) enum Act {
     MsgResend,
     /// On the message selected under the page: delete it, after a confirm (APRS-46.1, MENU-23).
     MsgDelete,
+    /// Write a short message in mode `0` (M17) or `1` (DMR): the SMS screen's writing page, from the card or the
+    /// list (chapter 28b).
+    WriteSms(u8),
 }
 
 pub(crate) type Opt = (&'static str, Act, crate::text::Txt);
@@ -193,6 +200,18 @@ const CONTACTS: [Opt; 3] = [
     ("Delete", Act::Sel(Sel::Delete, true), txt!("Contact goes; messages stay")),
     ("Station", Act::Sel(Sel::Station, false), txt!("Its page, when it is in the heard list")),
 ];
+/// Chapter 28b: the two digital modes, one page each, from their card and from their messages' list. The
+/// destination is M17's; DMR's is the talkgroup on its own settings page.
+const M17_OPTS: [Opt; 3] = [
+    ("Messages", Act::Open(Dest::M17Sms), txt!("Kept newest first; OK reads one, hold MENU writes one")),
+    ("Write a message", Act::WriteSms(super::sms::M17_MODE), txt!("Queued as pending: nothing keys up")),
+    ("Destination", Act::Open(Dest::Text(super::text::TextFor::M17Dst)), txt!("Who it goes to: a callsign, or @ALL")),
+];
+const DMR_OPTS: [Opt; 3] = [
+    ("Messages", Act::Open(Dest::DmrSms), txt!("Kept newest first; OK reads one, hold MENU writes one")),
+    ("Write a message", Act::WriteSms(super::sms::DMR_MODE), txt!("Short data; nothing keys up yet")),
+    ("DMR settings", Act::Open(Dest::DmrSetup), txt!("ID, colour code, timeslot, talkgroup")),
+];
 
 pub(crate) fn rows(of: Of) -> &'static [Opt] {
     match of {
@@ -209,6 +228,8 @@ pub(crate) fn rows(of: Of) -> &'static [Opt] {
         Of::Channels => &CHANNELS,
         Of::Station => &STATION,
         Of::Contacts => &CONTACTS,
+        Of::M17 => &M17_OPTS,
+        Of::Dmr => &DMR_OPTS,
     }
 }
 
@@ -227,6 +248,8 @@ pub(crate) fn title(of: Of) -> &'static [u8] {
         Of::PagerCard => b"Pager slot",
         Of::Station => b"APRS station",
         Of::Contacts => b"Contacts",
+        Of::M17 => b"M17",
+        Of::Dmr => b"DMR",
     }
 }
 
@@ -313,10 +336,24 @@ impl View for Options {
                 }
                 Act::Open(d) => {
                     app.back();
-                    // the heard list's own row from the heard list: back to it, not a second one over it
-                    if !(d == Dest::AprsHeard && matches!(app.screen, Screen::Aprs(a) if !a.station)) {
+                    // the heard list's own row from the heard list: back to it, not a second one over it (and the
+                    // same for a digital mode's messages, chapter 28b)
+                    let same = match (d, app.screen) {
+                        (Dest::AprsHeard, Screen::Aprs(a)) => !a.station,
+                        (Dest::M17Sms, Screen::Sms(s)) => s.mode == super::sms::M17_MODE && s.page == super::sms::LIST,
+                        (Dest::DmrSms, Screen::Sms(s)) => s.mode == super::sms::DMR_MODE && s.page == super::sms::LIST,
+                        _ => false,
+                    };
+                    if !same {
                         app.open(d);
                     }
+                }
+                // Chapter 28b: writing a short message, from its card or its list: the SMS screen's writing page,
+                // with the App's text buffer empty and ready.
+                Act::WriteSms(mode) => {
+                    app.back();
+                    app.text.clear();
+                    app.open_screen(Screen::Sms(super::sms::Sms { page: super::sms::COMPOSE, ..super::sms::Sms::list(mode) }));
                 }
                 Act::Grid => {
                     app.back();

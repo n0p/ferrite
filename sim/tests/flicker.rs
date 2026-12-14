@@ -257,6 +257,9 @@ const BUDGET: &[(&str, u64)] = &[
     ("B25 SSTV", 130000),
     // the list drawn whole on opening (72,000 px measured Nov 24, 2026); the rows only when a message comes
     ("B26 ACARS", 90000),
+    // M17-1, DMR-1: the two status cards; the fake radio's traffic updates them (7,448 px measured Dec 14, 2026)
+    ("B27 M17", 10000),
+    ("B28 DMR", 10000),
     ("B15 Frequency counter", 142000),
     ("B17 Alert", 2541000),
     ("B18 Crossband repeater", 135000),
@@ -281,6 +284,9 @@ const BUDGET: &[(&str, u64)] = &[
     ("C15 Go to waypoint", 134000),
     ("C16 GPS position", 93000),
     ("C18 HF recent", 65000),
+    // M17-1, DMR-1: the short-message lists (7,448 px measured Dec 14, 2026)
+    ("C20 M17 messages", 10000),
+    ("C21 DMR messages", 10000),
     ("D1 Quick", 75000),
     ("D2 More", 110000),
     ("D3 Settings group", 64000),
@@ -298,6 +304,9 @@ const BUDGET: &[(&str, u64)] = &[
     ("D23 Empty battery", 67000),
     ("D24 Mailbox", 10000),
     ("D25 Finish the update", 10000),
+    // M17-1, DMR-1: the DMR defaults editor; each knob turn redraws the grid and its foot (146,996 px measured
+    // Dec 14, 2026, in line with A5 Value editor)
+    ("D26 DMR settings", 184000),
     ("D3 Settings group #2", 88000),
     ("D3 Settings list #2", 77000), // Nov 10, 2026: the menus' rows 25 px from 22 (14 px text), each row 14 % more
     ("A5 Value editor #2", 70000),

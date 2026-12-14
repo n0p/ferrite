@@ -618,13 +618,15 @@ fn states_are_small() {
         ("scanlists", size_of::<scanlists::ScanLists>()),
         ("recall", size_of::<recall::Recall>()),
         ("options", size_of::<opts::Options>()),
+        ("sms", size_of::<sms::Sms>()),
     ];
     std::println!("Screen {} bytes; {sizes:?}", size_of::<Screen>());
     for (name, n) in sizes {
         // compose keeps multi-tap timing, predictive entry's pick, case, mark and quick list (TEXT-2) and the
         // cursor (TEXT-12): 14 bytes, still inside the 16 of a Screen
         // browse: 10 since zone numbers are 2 bytes (decision 333)
-        assert!(n <= match name { "compose" => 14, "browse" => 10, _ => 8 }, "{name}: {n} bytes");
+        // sms (chapter 28b): the mode, the page, the count, the cursor and multi-tap's four: 12
+        assert!(n <= match name { "compose" => 14, "browse" => 10, "sms" => 12, _ => 8 }, "{name}: {n} bytes");
     }
 }
 

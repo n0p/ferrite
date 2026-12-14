@@ -52,9 +52,15 @@ pub enum TextFor {
     ContactName,
     /// 0 5 9 9: who auto reply answers (APRS-57.1): capitals, digits and `-`, * typing the wildcard.
     ReplyTo,
+    /// DMR's subscriber ID (chapter 28b, D26): digits, 24 bits.
+    DmrId,
+    /// DMR's talkgroup (chapter 28b, D26): digits, 24 bits.
+    DmrTg,
+    /// M17's default destination (chapter 28b, M17-2): a callsign or `@ALL`.
+    M17Dst,
 }
 
-crate::screens::shared::mix_variants!(TextFor { ChannelName, Channel(n), SaveName, Zone(z), Preset(n), Callsign, PowerOn, DtmfName(n), GridFixed, GridWaypoint, Capcode, Clock, AprsPath, ContactCall, ContactName, ReplyTo });
+crate::screens::shared::mix_variants!(TextFor { ChannelName, Channel(n), SaveName, Zone(z), Preset(n), Callsign, PowerOn, DtmfName(n), GridFixed, GridWaypoint, Capcode, Clock, AprsPath, ContactCall, ContactName, ReplyTo, DmrId, DmrTg, M17Dst });
 
 /// What a text takes: any text, a channel name (the name set, CHAN-31), capitals and digits (a callsign, a grid
 /// square), digits only, or a path (capitals and digits with # typing the comma between entries).
@@ -85,6 +91,9 @@ impl TextFor {
             TextFor::ContactCall => "Contact callsign",
             TextFor::ContactName => "Contact name",
             TextFor::ReplyTo => "Reply to",
+            TextFor::DmrId => "DMR ID",
+            TextFor::DmrTg => "DMR talkgroup",
+            TextFor::M17Dst => "M17 destination",
         }
     }
 
@@ -97,6 +106,9 @@ impl TextFor {
             TextFor::GridFixed | TextFor::GridWaypoint => 6,
             TextFor::Capcode => 7,
             TextFor::Clock => 12,
+            // chapter 28b: a 24-bit number is eight digits; the M17 destination is the settings' ten characters
+            TextFor::DmrId | TextFor::DmrTg => 8,
+            TextFor::M17Dst => 10,
             _ => 16,
         }
     }
@@ -125,15 +137,30 @@ impl TextFor {
             TextFor::ReplyTo => Buf::from(app.aprs_cfg().reply_to_text()),
             TextFor::ContactCall => Buf::from(app.contact_call.as_bytes()),
             TextFor::ContactName => store.data().contact_of(app.contact_call.as_bytes()).map_or(Buf::new(), |c| Buf::from(c.name.as_bytes())),
+            TextFor::DmrId if app.set.dmr_id == 0 => Buf::new(),
+            TextFor::DmrId => {
+                let mut b = Buf::new();
+                let _ = uwrite!(b, "{}", app.set.dmr_id);
+                b
+            }
+            TextFor::DmrTg => {
+                let mut b = Buf::new();
+                let _ = uwrite!(b, "{}", app.set.dmr_tg);
+                b
+            }
+            TextFor::M17Dst => Buf::from(app.set.m17_dst.as_bytes()),
         }
     }
 
     fn kind(self) -> Kind {
         match self {
             TextFor::Callsign | TextFor::GridFixed | TextFor::GridWaypoint | TextFor::ContactCall => Kind::Caps,
-            TextFor::Capcode | TextFor::Clock => Kind::Digits,
+            TextFor::Capcode | TextFor::Clock | TextFor::DmrId | TextFor::DmrTg => Kind::Digits,
             TextFor::AprsPath => Kind::Path,
             TextFor::ReplyTo => Kind::Pattern,
+            // `@ALL` and a hash address's `#` come from the symbols page; what the address encoder takes is checked
+            // when it is kept (chapter 28b, M17-2)
+            TextFor::M17Dst => Kind::Any,
             TextFor::ChannelName | TextFor::Channel(_) | TextFor::SaveName | TextFor::ContactName => Kind::Name,
             _ => Kind::Any,
         }
@@ -463,6 +490,30 @@ fn keep(to: TextFor, app: &mut App, store: &impl ChannelStore) {
                 return app.toast_t(b"APRS path", txt!("like WIDE1-1,WIDE2-1"));
             }
             app.set_aprs_custom_path(t.as_bytes());
+        }
+        TextFor::DmrId => {
+            // chapter 28b, D26: 24 bits; empty is none set
+            let v = t.as_bytes().iter().fold(0u32, |a, &c| a.saturating_mul(10).saturating_add((c - b'0') as u32));
+            if v > 0x00FF_FFFF {
+                return app.toast_t(b"DMR ID", txt!("up to 16777215"));
+            }
+            app.set.dmr_id = v;
+        }
+        TextFor::DmrTg => {
+            // chapter 28b, D26: a talkgroup of 1 to 24 bits (0 is no talkgroup at all)
+            let v = t.as_bytes().iter().fold(0u32, |a, &c| a.saturating_mul(10).saturating_add((c - b'0') as u32));
+            if v == 0 || v > 0x00FF_FFFF {
+                return app.toast_t(b"DMR talkgroup", txt!("1 to 16777215"));
+            }
+            app.set.dmr_tg = v;
+        }
+        TextFor::M17Dst => {
+            // chapter 28b, M17-2: what the M17 address encoder takes, an address word or `@ALL`; empty is none set
+            if !t.is_empty() && !super::m17::addr_ok(t.as_bytes()) {
+                return app.toast_t(b"M17 destination", txt!("a callsign, or @ALL"));
+            }
+            app.set.m17_dst = crate::settings::Text::EMPTY;
+            t.as_bytes().iter().for_each(|&c| _ = app.set.m17_dst.push(c.to_ascii_uppercase()));
         }
         TextFor::GridFixed | TextFor::GridWaypoint => {
             // GPS-21: 4 or 6 characters, the square's centre; anything else stays here to be fixed

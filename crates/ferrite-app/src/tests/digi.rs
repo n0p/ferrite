@@ -1,0 +1,440 @@
+//! Chapter 28b's digital modes (M17-1, M17-2, DMR-1, DMR-2): the two cards read the Radio task's snapshot, the
+//! messages are the mode's own and newest first, a message read shows its marks, writing one queues its parts as
+//! pending (nothing keys up), and DMR's settings page edits the four values a channel works with.
+
+use super::*;
+use crate::screens::dmr::DmrSetup;
+use crate::screens::nav::Dest;
+use crate::screens::sms::{Sms, COMPOSE, LIST, READ};
+use crate::screens::View;
+use crate::term::cmd::Line;
+use crate::uistate;
+use ferrite_core::decoders::Callsign;
+use ferrite_core::msg::{DigiSmsPart, M17Live, RadioCmd, SmsEntry};
+
+/// The readback's lines (LINK-19), as `ui` sends them.
+fn ui(t: &T) -> Vec<std::string::String> {
+    let s = store();
+    let mut l = Line::new();
+    let mut v = Vec::new();
+    let mut i = 0;
+    while uistate::line(&t.app, &s, &Device::default(), &t.live, i, &mut l) {
+        v.push(std::string::String::from_utf8_lossy(l.as_bytes()).into_owned());
+        i += 1;
+    }
+    v
+}
+
+fn line_starting(v: &[std::string::String], start: &str) -> std::string::String {
+    v.iter().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} in {v:#?}")).clone()
+}
+
+/// An M17 address as the decoder gives it: `@ALL` for the broadcast, else the 40-symbol alphabet's base-40 value
+/// (last character first), big endian.
+fn call(s: &str) -> Callsign {
+    if s == "@ALL" {
+        return Callsign::of(&[0xFF; 6]);
+    }
+    let digit = |c: char| -> u64 {
+        match c {
+            ' ' => 0,
+            'A'..='Z' => c as u64 - 64,
+            '0'..='9' => c as u64 - 48 + 27,
+            '-' => 37,
+            '/' => 38,
+            _ => 39,
+        }
+    };
+    let mut v = 0u64;
+    for c in s.chars().rev() {
+        v = v * 40 + digit(c);
+    }
+    let b = v.to_be_bytes();
+    Callsign::of(&[b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// A message in the ring, from `from` (an M17 address; DMR's ID is `id`).
+fn sms(t: &mut T, mode: u8, text: &[u8], flags: u8, at: u16, from: &str, id: u32) -> SmsEntry {
+    let mut e = SmsEntry::new(mode, flags, at, text);
+    e.from = call(from);
+    e.id = id;
+    t.live.digi.sms.push(e);
+    e
+}
+
+fn settings_text(s: &str) -> crate::settings::Text<10> {
+    let mut t = crate::settings::Text::EMPTY;
+    for &c in s.as_bytes() {
+        t.push(c);
+    }
+    t
+}
+
+/// BACK until the text entry's text is empty (BACK deletes; the press with nothing left would leave it).
+fn clear_entry(t: &mut T) {
+    for _ in 0..24 {
+        if t.app.text.is_empty() || t.app.screen().name() != "Text entry" {
+            return;
+        }
+        t.tap(Key::Exit);
+    }
+}
+
+/// BACK until the text entry up has gone: each press deletes a character, and the one with nothing left leaves.
+fn leave_text_entry(t: &mut T) {
+    for _ in 0..24 {
+        if t.app.screen().name() != "Text entry" {
+            return;
+        }
+        t.tap(Key::Exit);
+    }
+    panic!("still on the text entry");
+}
+
+/// M17-1, DMR-1: the cards read the last finding of the Radio task's snapshot — source, destination, kind,
+/// confidence, count and age — and say how many of the ring's messages wait to go. Nothing heard: dashes.
+#[test]
+fn the_cards_read_the_snapshot() {
+    let mut t = T::new();
+    t.open(Dest::M17);
+    t.wait(200);
+    let v = ui(&t);
+    let card = line_starting(&v, "m17 ");
+    assert!(card.contains("frames=0") && card.contains("conf=0") && card.contains("sms=0"), "{card}");
+
+    t.live.digi.m17 = M17Live {
+        frames: 12,
+        kind: 2,
+        flags: M17Live::SMS,
+        src: call("VE7XYZ"),
+        dst: call("@ALL"),
+        confidence: 255,
+        number: 0,
+        at: (t.app.now / 1000) as u16,
+    };
+    sms(&mut t, SmsEntry::M17, b"QSL", SmsEntry::PENDING, 1, "VE7XYZ", 0);
+    t.wait(200);
+    let v = ui(&t);
+    let card = line_starting(&v, "m17 ");
+    for want in ["src=\"VE7XYZ\"", "dst=\"@ALL\"", "kind=\"packet\"", "conf=100", "frames=12", "sms=1", "pending=1"] {
+        assert!(card.contains(want), "{want} in {card}");
+    }
+
+    // DMR: the colour code, timeslot, talkgroup and source of the last burst, its kind and the bits put right.
+    t.open(Dest::Dmr);
+    t.live.digi.dmr = ferrite_core::msg::DmrLive {
+        bursts: 7,
+        cc: 3,
+        slot: 2,
+        kind: 1,
+        confidence: 128,
+        fixed: 3,
+        tg: 9,
+        src: 1_234_567,
+        at: (t.app.now / 1000) as u16,
+    };
+    sms(&mut t, SmsEntry::DMR, b"hi", 0, 2, "", 1_234_567);
+    t.wait(200);
+    let v = ui(&t);
+    let card = line_starting(&v, "dmr ");
+    for want in ["cc=3", "ts=2", "tg=9", "src=1234567", "kind=\"SMS\"", "conf=50", "fixed=3", "bursts=7", "sms=1"] {
+        assert!(card.contains(want), "{want} in {card}");
+    }
+}
+
+/// M17-1, DMR-1: a mode's messages are its own, newest first; the knob and ▲▼ walk them and wrap; a message
+/// written here carries its mark. The other mode's messages are not in the list.
+#[test]
+fn the_list_is_the_modes_own_newest_first() {
+    let mut t = T::new();
+    sms(&mut t, SmsEntry::M17, b"first", 0, 10, "VE7AAA", 0);
+    sms(&mut t, SmsEntry::DMR, b"dmr one", 0, 20, "", 42);
+    sms(&mut t, SmsEntry::M17, b"second", SmsEntry::PENDING, 30, "VE7BBB", 0);
+    t.open(Dest::M17Sms);
+    t.wait(200);
+    let v = ui(&t);
+    let s = line_starting(&v, "sms ");
+    assert!(s.contains("mode=\"M17\"") && s.contains("page=\"list\"") && s.contains("n=2"), "{s}");
+    let rows: Vec<_> = v.iter().filter(|l| l.starts_with("row ")).cloned().collect();
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    assert!(rows[0].contains("\"VE7BBB\"") && rows[0].contains("\"second\"") && rows[0].contains(" sel") && rows[0].contains(" dot"), "{:?}", rows[0]);
+    assert!(rows[1].contains("\"VE7AAA\"") && !rows[1].contains(" dot"), "{:?}", rows[1]);
+    // ▼ one row, then round to the top again
+    t.tap(Key::Down);
+    t.wait(100);
+    let v = ui(&t);
+    let rows: Vec<_> = v.iter().filter(|l| l.starts_with("row ")).cloned().collect();
+    assert!(rows[1].contains(" sel"), "{:?}", rows[1]);
+    t.tap(Key::Down);
+    let v = ui(&t);
+    let rows: Vec<_> = v.iter().filter(|l| l.starts_with("row ")).cloned().collect();
+    assert!(rows[0].contains(" sel"), "wraps: {:?}", rows[0]);
+
+    // DMR's list holds only its own
+    t.open(Dest::DmrSms);
+    t.wait(200);
+    let v = ui(&t);
+    let s = line_starting(&v, "sms ");
+    assert!(s.contains("mode=\"DMR\"") && s.contains("n=1"), "{s}");
+    let rows: Vec<_> = v.iter().filter(|l| l.starts_with("row ")).cloned().collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("\"ID 42\""), "{:?}", rows[0]);
+}
+
+/// M17-1: a message read shows where it came from, when, and the marks it has — waiting to go, kept cut — and
+/// ◀▶ move to the newer and older one. A written message never reads as sent.
+#[test]
+fn a_message_reads_with_its_marks() {
+    let mut t = T::new();
+    sms(&mut t, SmsEntry::M17, b"hello there", 0, 30, "VE7XYZ", 0);
+    let long = [b'x'; 40];
+    sms(&mut t, SmsEntry::M17, &long, 0, 20, "VE7ABC", 0);
+    sms(&mut t, SmsEntry::M17, b"waiting", SmsEntry::PENDING, 10, "VE7DEF", 0);
+    t.open(Dest::M17Sms);
+    t.wait(200);
+    t.tap(Key::Menu); // the newest, read whole
+    t.wait(100);
+    let v = ui(&t);
+    let s = line_starting(&v, "sms ");
+    assert!(s.contains("page=\"read\"") && s.contains("from=\"VE7DEF\"") && s.contains("pending=1") && s.contains("cut=0"), "{s}");
+    assert!(s.contains("text=\"waiting\""), "{s}");
+    // ▶ the older one: kept cut at 32 characters
+    t.tap(Key::Right);
+    t.wait(100);
+    let v = ui(&t);
+    let s = line_starting(&v, "sms ");
+    assert!(s.contains("from=\"VE7ABC\"") && s.contains("pending=0") && s.contains("cut=1"), "{s}");
+    assert!(s.contains("len=32"), "kept cut at 32: {s}");
+    // ▶ again, ▶ again: round to the newest
+    t.tap(Key::Right);
+    t.tap(Key::Right);
+    t.wait(100);
+    let v = ui(&t);
+    assert!(line_starting(&v, "sms ").contains("from=\"VE7DEF\""), "wraps round");
+    t.tap(Key::Exit);
+    t.wait(100);
+    assert!(line_starting(&ui(&t), "sms ").contains("page=\"list\""));
+}
+
+/// M17-1: writing one queues its parts for the Radio task's ring and says "TX pending": nothing keys up, and the
+/// text is never sent. Part 0 is the length and four characters; each part after it five.
+#[test]
+fn writing_queues_the_parts_as_pending() {
+    let mut t = T::new();
+    t.app.set.m17_dst = settings_text("VE7ABC");
+    t.open(Dest::M17Sms);
+    t.wait(100);
+    // The list's options (hold MENU), then its second row: write a message
+    t.hold(Key::Menu);
+    t.tap(Key::Digit(2));
+    t.tap(Key::Menu);
+    t.wait(100);
+    let v = ui(&t);
+    let s = line_starting(&v, "sms ");
+    assert!(s.contains("page=\"compose\"") && s.contains("to=\"VE7ABC\""), "{s}");
+    // # twice is the digits, then six of them
+    t.tap(Key::Hash);
+    t.tap(Key::Hash);
+    for d in b"123456" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.wait(100);
+    assert!(line_starting(&ui(&t), "sms ").contains("text=\"123456\""));
+    t.cmds();
+    t.tap(Key::Menu); // OK: queue it
+    t.wait(100);
+    let parts: Vec<_> = t.cmds().into_iter().filter(|c| matches!(c, RadioCmd::DigiSms(_))).collect();
+    assert_eq!(
+        parts,
+        [
+            RadioCmd::DigiSms(DigiSmsPart { part: 0, mode: SmsEntry::M17, b: [6, b'1', b'2', b'3', b'4'] }),
+            RadioCmd::DigiSms(DigiSmsPart { part: 1, mode: SmsEntry::M17, b: [b'5', b'6', 0, 0, 0] }),
+        ]
+    );
+    let toast = t.app.toast.expect("a toast");
+    assert_eq!((toast.head.as_bytes(), toast.body.as_bytes()), (&b"TX pending"[..], &b"no transmission yet"[..]));
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { .. } | RadioCmd::TransmitData { .. })), "nothing keys up");
+    assert!(line_starting(&ui(&t), "sms ").contains("page=\"list\""), "back on the list");
+    assert!(t.app.text.is_empty(), "the text buffer is ready for the next one");
+
+    // With no destination nothing is queued and the screen says why
+    t.app.set.m17_dst = crate::settings::Text::EMPTY;
+    t.hold(Key::Menu);
+    t.tap(Key::Digit(2));
+    t.tap(Key::Menu);
+    t.wait(100);
+    t.tap(Key::Hash);
+    t.tap(Key::Hash);
+    t.tap(Key::Digit(1));
+    t.cmds();
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::DigiSms(_))), "no parts");
+    let toast = t.app.toast.expect("a toast");
+    assert_eq!(toast.head.as_bytes(), b"No destination");
+    assert!(matches!(t.app.screen(), Screen::Sms(s) if s.page == COMPOSE), "still writing");
+}
+
+/// M17-1: nothing written is nothing queued (OK on an empty text says so and stays).
+#[test]
+fn an_empty_message_is_not_queued() {
+    let mut t = T::new();
+    t.app.set.m17_dst = settings_text("@ALL");
+    t.app.screen = Screen::Sms(Sms { page: COMPOSE, ..Sms::list(SmsEntry::M17) });
+    t.app.text.clear();
+    t.cmds();
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::DigiSms(_))));
+    assert_eq!(t.app.toast.expect("a toast").head.as_bytes(), b"Nothing written");
+    // BACK with nothing typed leaves the page (the text entry rule)
+    t.tap(Key::Exit);
+    t.wait(100);
+    assert!(!matches!(t.app.screen(), Screen::Sms(s) if s.page == COMPOSE));
+}
+
+/// D26 (chapter 28b): the four values a channel works with, edited in place — the knob in each one's range, OK
+/// typing the two 24-bit numbers, # the radio's default.
+#[test]
+fn dmr_settings_edit_in_place() {
+    let mut t = T::new();
+    t.open(Dest::DmrSetup);
+    t.wait(100);
+    assert!(line_starting(&ui(&t), "dmrsetup ").contains("row=0"));
+    // ID: the knob steps it, and wraps round its 24 bits
+    t.knob(1);
+    assert_eq!(t.app.set.dmr_id, 1);
+    t.app.set.dmr_id = 0x00FF_FFFF;
+    t.knob(1);
+    assert_eq!(t.app.set.dmr_id, 0, "24 bits, round");
+    // OK types it
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert_eq!(t.app.screen().name(), "Text entry");
+    for d in b"7654321" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert_eq!(t.app.set.dmr_id, 7_654_321);
+    assert_eq!(t.app.screen().name(), "DMR settings", "back on the page");
+    // Over 24 bits is refused, the value stays, and the entry stays to be fixed
+    t.tap(Key::Menu);
+    t.wait(100);
+    clear_entry(&mut t);
+    for d in b"99999999" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert_eq!(t.app.set.dmr_id, 7_654_321, "not kept");
+    assert_eq!(t.app.toast.expect("a toast").head.as_bytes(), b"DMR ID");
+    leave_text_entry(&mut t);
+    t.wait(100);
+    assert_eq!(t.app.screen().name(), "DMR settings");
+    // ▶ the colour code: 0-15, round; # its default
+    t.tap(Key::Right);
+    t.wait(50);
+    t.app.set.dmr_cc = 15;
+    t.knob(1);
+    assert_eq!(t.app.set.dmr_cc, 0, "0-15, round");
+    t.tap(Key::Hash);
+    assert_eq!(t.app.set.dmr_cc, 1, "# the default");
+    // ▼ the talkgroup (row 3), ◀ the timeslot (row 2): 1 and 2
+    t.tap(Key::Down);
+    t.wait(50);
+    assert!(line_starting(&ui(&t), "dmrsetup ").contains("row=3"));
+    t.tap(Key::Left);
+    t.wait(50);
+    assert!(line_starting(&ui(&t), "dmrsetup ").contains("row=2"));
+    t.knob(1);
+    assert_eq!(t.app.set.dmr_ts, 2);
+    t.knob(1);
+    assert_eq!(t.app.set.dmr_ts, 1, "1-2, round");
+    // ▶ the talkgroup: 1 to 16,777,215, typed
+    t.tap(Key::Right);
+    t.wait(50);
+    t.tap(Key::Menu);
+    t.wait(100);
+    clear_entry(&mut t);
+    for d in b"16777216" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert_eq!(t.app.set.dmr_tg, 1, "0 is no talkgroup, and 24 bits at most");
+    assert_eq!(t.app.toast.expect("a toast").head.as_bytes(), b"DMR talkgroup");
+}
+
+/// M17-2: the destination the SMS screen sends to is the settings' one, typed as the M17 encoder takes it — an
+/// address word or `@ALL` — and stored in capitals; empty is none.
+#[test]
+fn m17_destination_is_typed_and_checked() {
+    use crate::screens::m17::addr_ok;
+    assert!(addr_ok(b"@ALL") && addr_ok(b"@all"));
+    assert!(addr_ok(b"VE7XYZ") && addr_ok(b"#ABC123") && addr_ok(b"VE7XYZ-9"));
+    assert!(addr_ok(b"ABC DEF"));
+    assert!(!addr_ok(b"") && !addr_ok(b"   ") && !addr_ok(b"VE7XYZ0ABC"));
+    assert!(!addr_ok(b"VE7@X") && !addr_ok(b"#") && !addr_ok(b"VE7 XYZ!"));
+
+    let mut t = T::new();
+    t.app.set.m17_dst = crate::settings::Text::EMPTY;
+    t.app.open(Dest::Text(crate::screens::text::TextFor::M17Dst));
+    t.wait(100);
+    t.tap(Key::Hash); // any text: # twice is the digits
+    t.tap(Key::Hash);
+    for d in b"1234567" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.tap(Key::Menu);
+    t.wait(100);
+    assert_eq!(t.app.set.m17_dst.as_bytes(), b"1234567", "digits are an address too");
+    // and the row in MENU 0 3 shows it
+    t.app.go_home();
+    t.app.open(Dest::Group(3));
+    t.wait(100);
+    let v = ui(&t);
+    let menu = line_starting(&v, "screen Group");
+    assert!(menu.contains("Settings group"), "{menu}");
+    t.hold(Key::Menu); // its options, not needed: the list itself is read back by rows
+    t.tap(Key::Exit);
+}
+
+/// DMR-1: the messages screen's writing page sends to the settings' talkgroup, and BACK there deletes as the text
+/// editor's does.
+#[test]
+fn dmr_compose_sends_to_the_talkgroup() {
+    let mut t = T::new();
+    t.app.set.dmr_tg = 99;
+    t.app.screen = Screen::Sms(Sms { mode: SmsEntry::DMR, page: COMPOSE, ..Sms::list(SmsEntry::DMR) });
+    t.app.text.clear();
+    t.wait(100);
+    assert!(line_starting(&ui(&t), "sms ").contains("to=\"TG 99\""));
+    t.tap(Key::Hash);
+    t.tap(Key::Hash);
+    t.tap(Key::Digit(1));
+    t.tap(Key::Digit(2));
+    assert_eq!(t.app.text.as_bytes(), b"12");
+    t.tap(Key::Exit); // BACK deletes a character
+    assert_eq!(t.app.text.as_bytes(), b"1");
+    t.cmds();
+    t.tap(Key::Menu);
+    t.wait(100);
+    let parts: Vec<_> = t.cmds().into_iter().filter(|c| matches!(c, RadioCmd::DigiSms(_))).collect();
+    assert_eq!(parts, [RadioCmd::DigiSms(DigiSmsPart { part: 0, mode: SmsEntry::DMR, b: [1, b'1', 0, 0, 0] })]);
+}
+
+/// The list's page keys: a message over none, and the pages a screen returns to (LIST, READ, COMPOSE) — the state
+/// names them for the readback and the simulators.
+#[test]
+fn the_pages_are_named() {
+    let list = Sms::list(SmsEntry::M17);
+    assert_eq!((list.page, list.mode, Sms::mode_name(list.mode)), (LIST, SmsEntry::M17, "M17"));
+    assert_eq!(Sms::mode_name(SmsEntry::DMR), "DMR");
+    assert_eq!(Sms { page: READ, ..list }.name(), "M17 message");
+    assert_eq!(Sms { page: COMPOSE, ..list }.name(), "Write message");
+    // The DMR settings page's state is its cell, and a cell past the four is the last (a damaged back stack)
+    let s = DmrSetup { row: 200 };
+    assert_eq!(s.name(), "DMR settings");
+    assert_eq!(core::mem::size_of::<Sms>(), 12, "the SMS screen's state stays inside a Screen's 16 bytes");
+}

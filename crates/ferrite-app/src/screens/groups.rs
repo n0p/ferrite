@@ -160,6 +160,8 @@ const G3: Items = items!(
     "Satellites||", txtc!("Passes, pointing and Doppler for FM satellites."),
     "SSTV||", txtc!("Receive and send pictures."),
     "ACARS||", txtc!("Aircraft data messages (on trial)."),
+    "M17||", txtc!("Frames and short messages on M17."),
+    "DMR||", txtc!("Tier II bursts, talkgroups and short messages."),
 );
 const G4: Items = items!(
     "Event log||", txtc!("Every decode and alert."),
@@ -972,6 +974,16 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             let d = s.scope_dwell.clamp(1, 100);
             let _ = uwrite!(b, "{}.{} ms", d / 10, d % 10);
             s.scope_dwell != 100
+        }
+        // Chapter 28b: M17's row shows the destination messages go to; DMR's the colour code and timeslot a
+        // channel works with (the per-channel table isn't built yet).
+        [3, 9] => {
+            b.set(if s.m17_dst.is_empty() { b"No destination".as_slice() } else { s.m17_dst.as_bytes() });
+            !s.m17_dst.is_empty()
+        }
+        [3, 10] => {
+            let _ = uwrite!(b, "CC {}, TS {}", s.dmr_cc.min(15), s.dmr_ts.clamp(1, 2));
+            s.dmr_cc != Settings::DEFAULT.dmr_cc || s.dmr_ts != Settings::DEFAULT.dmr_ts
         }
         [5, 3] => {
             // APRS-29.2: Off, Tracker, On or KISS
@@ -1791,17 +1803,18 @@ mod shape_tests {
         }
     }
 
-    /// MENU-3: at most 9 items per list, every list on one screen, and a group's third level is the deepest
-    /// (MENU 0 g s i): sub-lists hang only off a group's own rows and have no sub-lists of their own.
+    /// MENU-3: at most 10 items per list, every list on one screen, and a group's third level is the deepest
+    /// (MENU 0 g s i): sub-lists hang only off a group's own rows and have no sub-lists of their own. A list's
+    /// tenth row is MENU 0 g 10: a digit reaches rows 1-9 and ▼ the tenth (chapter 28b's DMR).
     #[test]
     fn menu_shape() {
         for (g, items) in GROUP_ITEMS.iter().enumerate() {
-            assert!(!items.is_empty() && items.len() <= 9, "group {} has {} items", g + 1, items.len());
+            assert!(!items.is_empty() && items.len() <= 10, "group {} has {} items", g + 1, items.len());
         }
         for ((g, s), items) in SUBS {
             assert!((1..=9).contains(&g) && (1..=9).contains(&s), "sub-list ({g}, {s})");
             assert!(s as usize <= GROUP_ITEMS[g as usize - 1].len(), "({g}, {s}) hangs off a row its group has");
-            assert!(!items.is_empty() && items.len() <= 9, "({g}, {s}) has {} items", items.len());
+            assert!(!items.is_empty() && items.len() <= 10, "({g}, {s}) has {} items", items.len());
         }
         // SETTINGS: every path is a menu item, once.
         for (i, r) in SETTINGS.iter().enumerate() {
