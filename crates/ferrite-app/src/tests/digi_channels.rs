@@ -89,8 +89,8 @@ fn ptt_on_digital_is_refused_with_a_toast() {
         t.press(Key::PTT, 100);
         assert!(matches!(t.app.screen(), Screen::Home), "a toast, not the refused screen");
         let toast = t.app.toast.expect("a toast");
-        assert_eq!(toast.head.as_bytes(), b"No digital voice");
-        assert_eq!(toast.body.as_bytes(), b"RX only");
+        assert_eq!(toast.head.as_bytes(), b"No voice TX");
+        assert_eq!(toast.body.as_bytes(), b"SMS sends data");
         assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })), "never keyed");
     }
     // Auto transmissions are refused too (the same refusal's words).

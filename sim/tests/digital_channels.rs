@@ -58,7 +58,7 @@ fn dmr_channel_journey() {
     r.expect_text("DMR");
     r.take_cmds();
     r.down(Key::Ptt(ferrite_core::keys::PTT_A)).wait(200);
-    r.expect_text("No digital voice");
+    r.expect_text("No voice TX");
     r.up(Key::Ptt(ferrite_core::keys::PTT_A)).wait(200);
     assert!(!r.sim.radio().live.tx.keyed, "no voice key-up on a digital channel");
     assert!(!r.take_cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })));

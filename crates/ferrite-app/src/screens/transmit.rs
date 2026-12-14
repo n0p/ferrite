@@ -102,7 +102,7 @@ pub fn ptt(app: &mut App, slot: u8) {
     }
     if let Some(r) = key_refusal(app, slot) {
         if r == Refusal::DigitalRxOnly {
-            return app.show_toast(b"No digital voice", b"RX only", false);
+            return app.show_toast(b"No voice TX", b"SMS sends data", false);
         }
         return refuse(app, slot, r);
     }
@@ -125,7 +125,7 @@ pub fn dial(app: &mut App, slot: u8, keys: &[u8]) -> bool {
     }
     if let Some(r) = key_refusal(app, slot) {
         if r == Refusal::DigitalRxOnly {
-            app.show_toast(b"No digital voice", b"RX only", false);
+            app.show_toast(b"No voice TX", b"SMS sends data", false);
             return false;
         }
         refuse(app, slot, r);
