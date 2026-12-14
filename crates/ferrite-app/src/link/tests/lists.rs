@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::data::{Data, Dtmf, Pos, RangePreset, Waypoint, WpSrc};
-use ferrite_core::link::{ADD, QUICK_OWN};
+use crate::dmr::{DmrChannel, DmrContact};
+use ferrite_core::link::{ADD, DMR_CHANNELS_MAX, DMR_CHAN_LEN, DMR_CONTACTS_MAX, DMR_CONTACT_LEN, QUICK_OWN};
 
 /// Every record of `w` by `READ_MANY` from 0: (index, record).
 fn all(pc: &mut Pc, w: u8) -> Vec<(u16, Vec<u8>)> {
@@ -219,6 +220,158 @@ fn lists_go_by_many_only() {
         assert_eq!(pc.ask(msg::READ, &[w, 0, 0, 0, 0, 100]).0, Status::BadArg as u8);
         assert_eq!(pc.write_parts(w, 0, &[1, 2], 200).0, Status::Refused as u8);
     }
+}
+
+fn dmr_chan_rec(num: u16, cc: u8, ts: u8, tg: u32) -> Vec<u8> {
+    crate::dmr::dmr_ch_encode(&DmrChannel { num, cc, ts, tg }).to_vec()
+}
+
+fn dmr_contact_rec(kind: u8, id: u32, name: &[u8]) -> Vec<u8> {
+    let mut r = std::vec![0u8; DMR_CONTACT_LEN];
+    r[0] = kind;
+    r[1..4].copy_from_slice(&id.to_le_bytes()[..3]);
+    r[4..4 + name.len()].copy_from_slice(name);
+    r
+}
+
+/// DMR-1: the per-channel DMR table over the link: `READ_MANY` lists only the channels with an entry, `WRITE_MANY`
+/// saves one by channel number (its record carries that number), the same record again writes nothing, `USED` is a
+/// bitmap of 4,032 bits, bad numbers, reserved values and lengths are refused, length 0 and `DELETE` clear it.
+#[test]
+fn dmr_channel_entries_over_the_link() {
+    let mut pc = Pc::new(true);
+    assert!(pc.read_all(what::DMR_CHANNEL, DMR_CHANNELS_MAX).0.is_empty());
+    let (s, a) = pc.ask(msg::USED, &[what::DMR_CHANNEL]);
+    assert_eq!(s, 0);
+    assert_eq!((u16::from_le_bytes([a[0], a[1]]), u16::from_le_bytes([a[2], a[3]])), (DMR_CHANNELS_MAX, 0));
+    assert_eq!(a.len(), 4 + crate::link::USED_MAX.div_ceil(8) as usize);
+    assert!(a[4..].iter().all(|&b| b == 0));
+
+    let r11 = dmr_chan_rec(11, 7, 2, 91);
+    let r3999 = dmr_chan_rec(3999, 15, 1, 0x00AB_CDEF);
+    assert_eq!(pc.write_many(what::DMR_CHANNEL, &[(11, r11.clone()), (3999, r3999.clone())]), (0, std::vec![2]));
+    assert_eq!(pc.st.data().dmr_channel(11), Some(DmrChannel { num: 11, cc: 7, ts: 2, tg: 91 }));
+    assert_eq!(pc.st.data().dmr_channel(3999), Some(DmrChannel { num: 3999, cc: 15, ts: 1, tg: 0x00AB_CDEF }));
+    assert_eq!(pc.read_all(what::DMR_CHANNEL, DMR_CHANNELS_MAX).0, std::vec![(11, r11.clone()), (3999, r3999.clone())]);
+
+    // USED maps the two held channels, in parts of USED_MAX from a first index.
+    let (mut bits, mut first) = (Vec::new(), 0u16);
+    while first < DMR_CHANNELS_MAX {
+        let mut p = std::vec![what::DMR_CHANNEL];
+        p.extend_from_slice(&first.to_le_bytes());
+        let (s, a) = pc.ask(msg::USED, &p);
+        assert_eq!(s, 0);
+        assert_eq!((u16::from_le_bytes([a[0], a[1]]), u16::from_le_bytes([a[2], a[3]])), (DMR_CHANNELS_MAX, first));
+        let k = (DMR_CHANNELS_MAX - first).min(crate::link::USED_MAX);
+        assert_eq!(a.len(), 4 + k.div_ceil(8) as usize);
+        bits.extend((0..k).map(|i| a[4 + i as usize / 8] >> (i % 8) & 1 != 0));
+        first += k;
+    }
+    assert_eq!(bits.iter().filter(|&&b| b).count(), 2);
+    assert!(bits[11] && bits[3999]);
+
+    // The same entry again writes nothing.
+    let v = pc.st.data().version();
+    assert_eq!(pc.write_many(what::DMR_CHANNEL, &[(11, r11.clone())]).0, 0);
+    assert_eq!(pc.st.data().version(), v);
+
+    // The record's number must be the index; the reserved bits and bytes must be zero.
+    let mut bad = r11.clone();
+    bad[..2].copy_from_slice(&12u16.to_le_bytes());
+    let (s, a) = pc.write_many(what::DMR_CHANNEL, &[(11, bad)]);
+    assert_eq!(s, Status::Invalid as u8);
+    assert!(std::str::from_utf8(&a[1..]).unwrap().contains("index"), "{a:?}");
+    for bad in [{
+        let mut r = r11.clone();
+        r[2] |= 0x20;
+        r
+    }, {
+        let mut r = r11.clone();
+        r[9] = 1;
+        r
+    }] {
+        let (s, a) = pc.write_many(what::DMR_CHANNEL, &[(11, bad)]);
+        assert_eq!(s, Status::Invalid as u8);
+        assert!(std::str::from_utf8(&a[1..]).unwrap().contains("colour code"), "{a:?}");
+    }
+    assert_eq!(pc.write_many(what::DMR_CHANNEL, &[(11, std::vec![0; DMR_CHAN_LEN - 1])]).0, Status::BadArg as u8);
+    assert_eq!(pc.write_many(what::DMR_CHANNEL, &[(DMR_CHANNELS_MAX, dmr_chan_rec(DMR_CHANNELS_MAX, 1, 1, 1))]).0, Status::NotFound as u8);
+    assert_eq!(pc.ask(msg::READ, &[what::DMR_CHANNEL, 0, 0, 0, 0, 100]).0, Status::BadArg as u8);
+    assert_eq!(pc.write_parts(what::DMR_CHANNEL, 11, &r11, 200).0, Status::Refused as u8);
+
+    // Length 0 clears, and DELETE clears too.
+    assert_eq!(pc.write_many(what::DMR_CHANNEL, &[(11, Vec::new())]).0, 0);
+    assert_eq!(pc.st.data().dmr_channel(11), None);
+    let del = std::vec![what::DMR_CHANNEL, (3999 & 255) as u8, (3999 >> 8) as u8];
+    assert_eq!(pc.ask(msg::DELETE, &del).0, 0);
+    assert_eq!(pc.st.data().dmr_channel(3999), None);
+    assert_eq!(pc.ask(msg::DELETE, &del).0, Status::NotFound as u8);
+    assert_eq!(pc.st.data().dmr_channel(3999), None);
+}
+
+/// DMR-1: the contacts and talkgroups over the link: `READ_MANY` lists those held as kind, 24-bit ID and a
+/// 16-byte zero-padded name; `WRITE_MANY` saves, renames and clears with an empty record; `USED` maps the 256
+/// places; bad kinds, names and lengths are refused with the reason; `DELETE` clears too.
+#[test]
+fn dmr_contacts_over_the_link() {
+    let mut pc = Pc::new(true);
+    assert!(pc.read_all(what::DMR_CONTACT, DMR_CONTACTS_MAX).0.is_empty());
+    let (s, a) = pc.ask(msg::USED, &[what::DMR_CONTACT]);
+    assert_eq!(s, 0);
+    assert_eq!((u16::from_le_bytes([a[0], a[1]]), u16::from_le_bytes([a[2], a[3]])), (DMR_CONTACTS_MAX, 0));
+    assert_eq!(a.len(), 4 + (DMR_CONTACTS_MAX as usize).div_ceil(8));
+    assert!(a[4..].iter().all(|&b| b == 0));
+
+    let c0 = dmr_contact_rec(0, 123_456, b"Alice");
+    let c5 = dmr_contact_rec(1, 0x00AB_CDEF, b"ABCDEFGHIJKLMNOP");
+    let c255 = dmr_contact_rec(1, 9, b"TG 9");
+    assert_eq!(pc.write_many(what::DMR_CONTACT, &[(0, c0.clone()), (5, c5.clone()), (255, c255.clone())]), (0, std::vec![3]));
+    assert_eq!(pc.st.data().dmr_contact(0), Some(DmrContact { kind: 0, id: 123_456, name: Buf::from(b"Alice") }));
+    assert_eq!(pc.st.data().dmr_contact(5), Some(DmrContact { kind: 1, id: 0x00AB_CDEF, name: Buf::from(b"ABCDEFGHIJKLMNOP") }));
+    assert_eq!(pc.st.data().dmr_contact(255), Some(DmrContact { kind: 1, id: 9, name: Buf::from(b"TG 9") }));
+    assert_eq!(pc.read_all(what::DMR_CONTACT, DMR_CONTACTS_MAX).0, std::vec![(0, c0.clone()), (5, c5.clone()), (255, c255.clone())]);
+
+    let (s, a) = pc.ask(msg::USED, &[what::DMR_CONTACT]);
+    assert_eq!(s, 0);
+    assert_eq!((u16::from_le_bytes([a[0], a[1]]), u16::from_le_bytes([a[2], a[3]])), (DMR_CONTACTS_MAX, 0));
+    assert_eq!(a.len(), 4 + 32);
+    let held = |i: usize| a[4 + i / 8] >> (i % 8) & 1 != 0;
+    assert!(held(0) && held(5) && held(255));
+    assert_eq!((0..DMR_CONTACTS_MAX as usize).filter(|&i| held(i)).count(), 3);
+
+    // The same contact again writes nothing; renamed.
+    let v = pc.st.data().version();
+    assert_eq!(pc.write_many(what::DMR_CONTACT, &[(0, c0.clone())]).0, 0);
+    assert_eq!(pc.st.data().version(), v);
+    let c0b = dmr_contact_rec(0, 123_456, b"Alicia");
+    assert_eq!(pc.write_many(what::DMR_CONTACT, &[(0, c0b.clone())]).0, 0);
+    assert_eq!(pc.st.data().dmr_contact(0).unwrap().name.as_bytes(), b"Alicia");
+    assert_eq!(pc.read_all(what::DMR_CONTACT, DMR_CONTACTS_MAX).0[0], (0, c0b));
+
+    // Refused, with the reasons; nothing changed.
+    for (r, why) in [
+        (dmr_contact_rec(2, 1, b"Bad kind"), "kind"),
+        (dmr_contact_rec(0, 1, b""), "name"),
+        (dmr_contact_rec(0, 1, &[b'a', 0x7F]), "name"),
+    ] {
+        let (s, a) = pc.write_many(what::DMR_CONTACT, &[(1, r)]);
+        assert_eq!((s, a[0]), (Status::Invalid as u8, 0), "{why}");
+        assert!(std::str::from_utf8(&a[1..]).unwrap().contains(why), "{why}: {a:?}");
+    }
+    assert_eq!(pc.write_many(what::DMR_CONTACT, &[(1, std::vec![0; DMR_CONTACT_LEN - 1])]).0, Status::BadArg as u8);
+    assert_eq!(pc.write_many(what::DMR_CONTACT, &[(DMR_CONTACTS_MAX, c0.clone())]).0, Status::NotFound as u8);
+    assert_eq!(pc.st.data().dmr_contact(1), None, "refusals wrote nothing");
+    assert_eq!(pc.ask(msg::READ, &[what::DMR_CONTACT, 0, 0, 0, 0, 100]).0, Status::BadArg as u8);
+    assert_eq!(pc.write_parts(what::DMR_CONTACT, 0, &c0, 200).0, Status::Refused as u8);
+
+    // Length 0 clears one; DELETE clears another with its index.
+    assert_eq!(pc.write_many(what::DMR_CONTACT, &[(5, Vec::new())]).0, 0);
+    assert_eq!(pc.st.data().dmr_contact(5), None);
+    assert_eq!(pc.ask(msg::DELETE, &[what::DMR_CONTACT, 255, 0]).0, 0);
+    assert_eq!(pc.st.data().dmr_contact(255), None);
+    assert_eq!(pc.ask(msg::DELETE, &[what::DMR_CONTACT, 255, 0]).0, Status::NotFound as u8);
+    assert_eq!(pc.ask(msg::DELETE, &[what::DMR_CONTACT, (DMR_CONTACTS_MAX & 255) as u8, (DMR_CONTACTS_MAX >> 8) as u8]).0, Status::NotFound as u8);
+    assert_eq!(pc.read_all(what::DMR_CONTACT, DMR_CONTACTS_MAX).0.len(), 1, "only the first contact left");
 }
 
 fn skips_rec(f: &[u32]) -> Vec<u8> {

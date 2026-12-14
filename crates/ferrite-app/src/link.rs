@@ -909,7 +909,7 @@ impl Session {
     /// assembled is dropped.
     fn write_many(&mut self, p: &[u8]) -> Status {
         let Some((&w, recs)) = p.split_first() else { return Status::BadArg };
-        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO) {
+        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::DMR_CHANNEL | what::DMR_CONTACT) {
             return Status::BadArg; // the settings are one record, larger than a frame: WRITE
         }
         let mut r = recs;
@@ -980,6 +980,21 @@ impl Session {
             }
             what::PRESET if idx < st.data().presets() as u16 => request(st, Op::DeletePreset(idx as u8)),
             what::ZONE | what::PRESET => Status::NotFound,
+            // DMR-1: a channel's DMR entry or a contact, deleted whole (the same as a length-0 `WRITE_MANY`)
+            what::DMR_CHANNEL if idx < ferrite_core::link::DMR_CHANNELS_MAX => {
+                if st.data().dmr_channel(idx).is_none() {
+                    return Status::NotFound;
+                }
+                request(st, Op::ClearDmrChannel(idx))
+            }
+            what::DMR_CONTACT if idx < ferrite_core::link::DMR_CONTACTS_MAX => {
+                let i = idx as u8;
+                if st.data().dmr_contact(i).is_none() {
+                    return Status::NotFound;
+                }
+                request(st, Op::ClearDmrContact(i))
+            }
+            what::DMR_CHANNEL | what::DMR_CONTACT => Status::NotFound,
             _ => Status::BadArg,
         }
     }
@@ -1594,7 +1609,7 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
             }
             None => return Status::NotFound,
         },
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::DMR_CHANNEL | what::DMR_CONTACT => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
         // LINK-71: a list sector's hash
         what::LIST_HASH => match st.sector_hash(idx).filter(|_| idx < what::LIST_SECTORS) {
             Some(h) => win.put(&h.to_le_bytes()),
@@ -1652,7 +1667,7 @@ fn held<S: ChannelStore>(st: &S, w: u8, i: u16) -> bool {
         what::ZONE => st.zone_name(i).is_some(),
         what::CONTACT => i < st.data().contacts(),
         what::LIST_HASH => true,
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::held(st, w, i),
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::DMR_CHANNEL | what::DMR_CONTACT => lists::held(st, w, i),
         _ => st.data().preset(i as u8).is_some(),
     }
 }
@@ -1660,7 +1675,7 @@ fn held<S: ChannelStore>(st: &S, w: u8, i: u16) -> bool {
 /// `USED` (LINK-39): the index count, the first index answered (the request's, 0 without one), then the bitmap of
 /// the ones holding a record from there, as many as fit (1,880: 4,000 channels take three asks).
 fn used<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> Status {
-    let Some(w) = p.first().copied().filter(|&w| w < what::POSITION) else { return Status::BadArg }; // LINK-53 – LINK-56: READ_MANY
+    let Some(w) = p.first().copied().filter(|&w| w < what::POSITION || matches!(w, what::DMR_CHANNEL | what::DMR_CONTACT)) else { return Status::BadArg }; // LINK-53 – LINK-56: READ_MANY
     let Some(n) = indexes(st, w) else { return Status::BadArg };
     let first = if p.len() >= 3 { le16(&p[1..]) } else { 0 };
     if first > n {
@@ -2022,7 +2037,7 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             }
             request(st, Op::SaveContact(c))
         }
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::DMR_CHANNEL | what::DMR_CONTACT => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
         _ => Status::Refused, // nothing else is written over the link (LINK-3)
     }
 }

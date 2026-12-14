@@ -1330,6 +1330,66 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         ok
     }
 
+    /// DMR-1: contact or talkgroup `i` (0-255) from the table in FREE, None when it has no entry, the index is
+    /// past 255, the table's header doesn't check, or the entry's CRC doesn't.
+    pub fn dmr_contact_get(&self, i: u8) -> Option<DmrContact> {
+        if (i as u16) >= DMR_CONTACTS || !self.ok() || !crate::dmr::dmr_contact_header_valid(&self.f).ok()? {
+            return None;
+        }
+        let mut e = [0xFFu8; crate::dmr::DMR_CONTACT_ENTRY_LEN];
+        self.f.read(crate::dmr::dmr_contact_entry_addr(i), &mut e).ok()?;
+        crate::dmr::dmr_contact_entry_decode(&e)
+    }
+
+    /// DMR-1: writes contact or talkgroup `i` (0-255) to the table (creating its header on a blank table):
+    /// programmed in place when its entry is erased, else its 4 KB sector rewritten through the scratch ring.
+    /// The same entry again writes nothing.
+    pub fn dmr_contact_set(&self, i: u8, c: &DmrContact) -> bool {
+        let ok = (|| -> Result {
+            if (i as u16) >= DMR_CONTACTS || !self.ok() {
+                return Err(NorError);
+            }
+            let rec = crate::dmr::dmr_contact_entry_encode(c);
+            crate::dmr::dmr_contact_ensure_header(&self.f)?;
+            let addr = crate::dmr::dmr_contact_entry_addr(i);
+            let mut old = [0xFFu8; crate::dmr::DMR_CONTACT_ENTRY_LEN];
+            self.f.read(addr, &mut old)?;
+            if old == rec {
+                return Ok(());
+            }
+            self.put_rec(addr, &rec)
+        })()
+        .is_ok();
+        if ok {
+            self.bump();
+        }
+        ok
+    }
+
+    /// DMR-1: removes contact or talkgroup `i` from the table. An absent entry or table writes nothing.
+    pub fn dmr_contact_clear(&self, i: u8) -> bool {
+        let ok = (|| -> Result {
+            if (i as u16) >= DMR_CONTACTS || !self.ok() {
+                return Err(NorError);
+            }
+            if !crate::dmr::dmr_contact_header_valid(&self.f)? {
+                return Ok(());
+            }
+            let addr = crate::dmr::dmr_contact_entry_addr(i);
+            let mut old = [0xFFu8; crate::dmr::DMR_CONTACT_ENTRY_LEN];
+            self.f.read(addr, &mut old)?;
+            if old == [0xFFu8; crate::dmr::DMR_CONTACT_ENTRY_LEN] {
+                return Ok(());
+            }
+            self.clear(addr, crate::dmr::DMR_CONTACT_ENTRY_LEN as u32)
+        })()
+        .is_ok();
+        if ok {
+            self.bump();
+        }
+        ok
+    }
+
     fn read_zone(&self, z: ZoneId) -> Option<(Name, ZoneCfg)> {
         if z >= MAX_ZONES || !self.ok() {
             return None;
@@ -1906,6 +1966,8 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::PagerName(i, _) => i < ferrite_app::pager::NAMES,
             Op::DmrChannel(c) => c.num < DMR_CHANNELS,
             Op::ClearDmrChannel(n) => n < DMR_CHANNELS,
+            Op::DmrContact(i, _) => (i as u16) < DMR_CONTACTS,
+            Op::ClearDmrContact(i) => (i as u16) < DMR_CONTACTS,
             Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::MessagesReadFrom(_) | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal => true,
             Op::Quick(i, _) => (i as usize) < ferrite_app::words::QUICK,
             _ => return self.sat_accepts(op),
@@ -1993,6 +2055,20 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             }
             Op::ClearDmrChannel(n) => {
                 if self.dmr_clear(n) {
+                    Ok(())
+                } else {
+                    Err(NorError)
+                }
+            }
+            Op::DmrContact(i, c) => {
+                if self.dmr_contact_set(i, &c) {
+                    Ok(())
+                } else {
+                    Err(NorError)
+                }
+            }
+            Op::ClearDmrContact(i) => {
+                if self.dmr_contact_clear(i) {
                     Ok(())
                 } else {
                     Err(NorError)
@@ -2839,6 +2915,9 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
     }
     fn dmr_channel(&self, num: u16) -> Option<DmrChannel> {
         self.dmr_get(num)
+    }
+    fn dmr_contact(&self, i: u8) -> Option<DmrContact> {
+        self.dmr_contact_get(i)
     }
     /// DEC-24.1: the capcodes alone first (4 bytes each), the one record that has it then.
     fn pager_name_of(&self, capcode: u32) -> Option<Buf<{ ferrite_app::pager::NAME_MAX }>> {

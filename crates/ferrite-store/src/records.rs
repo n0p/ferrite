@@ -459,6 +459,8 @@ pub fn dtmf_encode(m: &Dtmf) -> [u8; DTMF_LEN] {
 
 /// The ten-byte DMR channel record and its codec live in `ferrite_app::dmr` (the UI and the store share them).
 pub use ferrite_app::dmr::{dmr_ch_decode, dmr_ch_encode, DmrChannel, DMR_CH_LEN, DMR_CHANNELS, DMR_TG_MAX, DMR_TS2};
+/// The twenty-byte DMR contact record and its codec, shared the same way.
+pub use ferrite_app::dmr::{dmr_contact_decode, dmr_contact_encode, DmrContact, DMR_CONTACTS, DMR_CONTACT_ID_MAX, DMR_CONTACT_LEN};
 
 #[cfg(test)]
 mod tests {

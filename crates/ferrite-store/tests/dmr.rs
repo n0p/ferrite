@@ -3,11 +3,12 @@
 //! a change rewrites its own sector once).
 
 use ferrite_app::data::{Data, NoData, Op};
-use ferrite_app::dmr::DmrChannel;
+use ferrite_app::dmr::{DmrChannel, DmrContact};
 use ferrite_core::layout::FREE;
-use ferrite_store::dmr::{dmr_entry_addr, dmr_header_addr, DMR_ENTRY_LEN, DMR_PER_SECTOR, DMR_SECTORS};
+use ferrite_store::dmr::{dmr_contact_entry_addr, dmr_contact_header_addr, dmr_entry_addr, dmr_header_addr, DMR_CONTACT_ENTRY_LEN, DMR_CONTACT_PER_SECTOR, DMR_CONTACT_SECTORS, DMR_ENTRY_LEN, DMR_PER_SECTOR, DMR_SECTORS};
 use ferrite_store::sim::SimFlash;
 use ferrite_store::FlashStore;
+use ferrite_ui::text::Buf;
 
 type Store = FlashStore<SimFlash, NoData>;
 
@@ -166,4 +167,157 @@ fn dmr_writes_use_one_sector() {
     assert_eq!(DMR_SECTORS, 16);
     assert!(dmr_entry_addr(DMR_PER_SECTOR) == dmr_entry_addr(0) + 4096);
     assert_eq!(DMR_ENTRY_LEN, 16);
+}
+
+fn contact(kind: u8, id: u32, name: &[u8]) -> DmrContact {
+    DmrContact { kind, id, name: Buf::from(name) }
+}
+
+/// DMR-1: contacts and talkgroups get/set by index 0-255 through their own table in FREE, behind the channel
+/// table; entries across the sector boundary (168/169) and the last place survive a remount, and the Data trait
+/// and Op path read and write the same table.
+#[test]
+fn dmr_contact_table_round_trips_and_persists() {
+    let s = mount(SimFlash::new());
+    assert_eq!(s.dmr_contact_get(0), None, "an empty table has no entry");
+    for (i, c) in [
+        (0u8, contact(0, 1, b"A")),
+        (168, contact(1, 0x00FF_FFFF, b"ABCDEFGHIJKLMNOP")),
+        (169, contact(0, 123_456, b"Alice")),
+        (255, contact(1, 42, b"TG 42")),
+    ] {
+        assert!(s.dmr_contact_set(i, &c), "{i}");
+        assert_eq!(s.dmr_contact_get(i), Some(c), "{i}");
+        assert_eq!(Data::dmr_contact(&s, i), Some(c), "the Data trait reads the same table, {i}");
+    }
+    assert_eq!(s.dmr_contact_get(1), None);
+    assert_eq!(s.dmr_contact_get(170), None);
+    assert_eq!(s.dmr_contact_get(254), None);
+    // Setting again the same contacts leaves the rest and changes one place only.
+    let c = contact(0, 999, b"Bob");
+    assert!(s.dmr_contact_set(169, &c));
+    assert_eq!(s.dmr_contact_get(169), Some(c));
+    assert_eq!(s.dmr_contact_get(168), Some(contact(1, 0x00FF_FFFF, b"ABCDEFGHIJKLMNOP")));
+    // The channel table in the same region is untouched by the contacts.
+    assert!(s.dmr_set(&ch(5, 3, 2, 55)));
+    assert_eq!(s.dmr_get(5), Some(ch(5, 3, 2, 55)));
+    assert!(s.dmr_contact_set(255, &contact(0, 7, b"Carol")));
+    assert_eq!(s.dmr_get(5), Some(ch(5, 3, 2, 55)), "channel entry intact");
+    // Clear one, then remount: both tables persist and their headers are in FREE.
+    assert!(s.dmr_contact_clear(169));
+    assert_eq!(s.dmr_contact_get(169), None);
+    assert_eq!(s.dmr_contact_get(168), Some(contact(1, 0x00FF_FFFF, b"ABCDEFGHIJKLMNOP")));
+    let f = s.into_parts().0;
+    assert!(SimFlash::place(dmr_contact_header_addr()).is_some(), "FREE is held by the simulator");
+    let s = mount(f);
+    assert_eq!(s.dmr_contact_get(0), Some(contact(0, 1, b"A")));
+    assert_eq!(s.dmr_contact_get(255), Some(contact(0, 7, b"Carol")));
+    assert_eq!(s.dmr_contact_get(169), None);
+    assert_eq!(s.dmr_get(5), Some(ch(5, 3, 2, 55)));
+    let nor = s.nor();
+    let at = SimFlash::at(dmr_contact_header_addr());
+    let mut h = [0u8; 16];
+    h.copy_from_slice(&nor.mem[at..at + 16]);
+    assert_eq!(&h[..4], b"FDMC");
+    assert_eq!((h[4], h[5]), (1, 0));
+    assert_eq!(u16::from_le_bytes([h[6], h[7]]), 256);
+    assert!(ferrite_store::dmr::dmr_contact_header_ok(&h));
+}
+
+/// DMR-1: the Op path sets and clears contacts, and the contact table lives behind the channel table in FREE,
+/// clear of every sector's scratch footer.
+#[test]
+fn dmr_contact_ops_and_geometry() {
+    let s = mount(SimFlash::new());
+    let c = contact(1, 0x0012_3456, b"Repeater 2");
+    assert!(Data::request(&s, Op::DmrContact(3, c)));
+    assert_eq!(s.dmr_contact_get(3), Some(c));
+    assert_eq!(dmr_contact_entry_addr(0), dmr_contact_header_addr() + 4096);
+    assert_eq!(dmr_contact_header_addr(), dmr_header_addr() + (1 + DMR_SECTORS) * 4096);
+    assert_eq!(dmr_contact_entry_addr(DMR_CONTACT_PER_SECTOR as u8), dmr_contact_entry_addr(0) + 4096);
+    assert_eq!(DMR_CONTACT_PER_SECTOR, 169);
+    assert_eq!(DMR_CONTACT_SECTORS, 2);
+    assert_eq!(DMR_CONTACT_ENTRY_LEN, 24);
+    for i in [0u8, 168, 169, 255] {
+        let a = dmr_contact_entry_addr(i);
+        assert!(FREE.contains(&a), "{i}");
+        assert!(a % 4096 + DMR_CONTACT_ENTRY_LEN as u32 <= 4096 - 32, "{i}: clear of the scratch footer");
+    }
+    assert!(Data::request(&s, Op::ClearDmrContact(3)));
+    assert_eq!(s.dmr_contact_get(3), None);
+    assert!(s.dmr_contact_clear(255), "clearing an absent entry is fine");
+}
+
+/// DMR-1: a torn contact entry (record or CRC) reads as none without disturbing its neighbours; a damaged
+/// header (magic, version, counts, lengths or CRC) hides the whole contact table; writing again recreates it.
+#[test]
+fn dmr_contact_corruption_and_crcs() {
+    let s = mount(SimFlash::new());
+    assert!(s.dmr_contact_set(5, &contact(0, 55, b"Five")));
+    assert!(s.dmr_contact_set(6, &contact(1, 66, b"Six")));
+
+    {
+        let mut nor = s.nor();
+        let at = SimFlash::at(dmr_contact_entry_addr(5));
+        nor.mem[at] ^= 1;
+    }
+    assert_eq!(s.dmr_contact_get(5), None, "torn record: CRC refuses it");
+    assert_eq!(s.dmr_contact_get(6), Some(contact(1, 66, b"Six")), "neighbour intact");
+
+    {
+        let mut nor = s.nor();
+        let at = SimFlash::at(dmr_contact_entry_addr(6));
+        nor.mem[at + 20] ^= 1;
+    }
+    assert_eq!(s.dmr_contact_get(6), None, "torn entry CRC");
+
+    assert!(s.dmr_contact_set(6, &contact(1, 66, b"Six")));
+    {
+        let mut nor = s.nor();
+        let at = SimFlash::at(dmr_contact_header_addr());
+        nor.mem[at + 13] ^= 1;
+    }
+    assert_eq!(s.dmr_contact_get(6), None, "header CRC");
+    assert_eq!(s.dmr_contact_get(5), None);
+
+    assert!(s.dmr_contact_set(7, &contact(0, 77, b"Seven")));
+    assert_eq!(s.dmr_contact_get(7), Some(contact(0, 77, b"Seven")));
+    assert_eq!(s.dmr_contact_get(6), Some(contact(1, 66, b"Six")), "clean entries remain readable");
+    assert_eq!(s.dmr_contact_get(5), None, "the torn entry stays rejected");
+
+    let good = ferrite_store::dmr::dmr_contact_header_bytes();
+    for pos in [0usize, 4, 6, 8, 10, 12] {
+        let mut h = good;
+        h[pos] ^= 1;
+        assert!(!ferrite_store::dmr::dmr_contact_header_ok(&h), "header byte {pos}");
+    }
+}
+
+/// DMR-1: contact writes to erased entries program in place (the header and entry bytes were erased, so only
+/// programs run); changing a contact rewrites its own sector once per change; the same entry writes nothing.
+#[test]
+fn dmr_contact_writes_use_one_sector() {
+    let s = mount(SimFlash::new());
+    let sector = (dmr_contact_entry_addr(70) / 4096) as usize;
+    let free_sectors = (FREE.start..FREE.end).step_by(4096).map(|a| (a / 4096) as usize).collect::<Vec<_>>();
+    for i in 60..64u8 {
+        assert!(s.dmr_contact_set(i, &contact(0, i as u32, b"Early")));
+    }
+    assert_eq!(s.nor().erases[sector], 0, "first writes into erased bytes erase nothing");
+    assert!(free_sectors.iter().all(|&i| s.nor().erases[i] == 0), "no FREE sector erased yet");
+
+    assert!(s.dmr_contact_set(70, &contact(1, 99, b"Seventy")));
+    for id in [100u32, 101, 102] {
+        assert!(s.dmr_contact_set(70, &contact(1, id, b"Seventy")));
+        assert_eq!(s.dmr_contact_get(70), Some(contact(1, id, b"Seventy")));
+    }
+    assert_eq!(s.nor().erases[sector], 3, "one erase of its own sector per change");
+    for &i in &free_sectors {
+        if i != sector {
+            assert_eq!(s.nor().erases[i], 0, "other FREE sectors untouched");
+        }
+    }
+    let before = s.nor().erases.clone();
+    assert!(s.dmr_contact_set(70, &contact(1, 102, b"Seventy")));
+    assert_eq!(s.nor().erases, before, "same entry again: no write, no erase");
 }

@@ -585,6 +585,10 @@ pub enum Op {
     DmrChannel(crate::dmr::DmrChannel),
     /// DMR-1: the channel's entry removed from the table, back to the radio's defaults.
     ClearDmrChannel(u16),
+    /// DMR-1: contact or talkgroup `i` (0-255) in the table, set or replaced.
+    DmrContact(u8, crate::dmr::DmrContact),
+    /// DMR-1: contact or talkgroup `i` removed from the table.
+    ClearDmrContact(u8),
 }
 
 impl Op {
@@ -825,6 +829,10 @@ pub trait Data {
     /// DMR-1: a channel's DMR settings (colour code, timeslot, talkgroup), read from the table when asked (no
     /// RAM). None when the channel has no entry: the radio's defaults apply.
     fn dmr_channel(&self, _num: u16) -> Option<crate::dmr::DmrChannel> {
+        None
+    }
+    /// DMR-1: DMR contact or talkgroup `i` (0-255), read from the table when asked (no RAM). None when empty.
+    fn dmr_contact(&self, _i: u8) -> Option<crate::dmr::DmrContact> {
         None
     }
     /// DEC-24.1: the name given to `capcode`, if any (the first of the pager names that has it).
