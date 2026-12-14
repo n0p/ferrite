@@ -19,7 +19,7 @@ use crate::chan::DSP;
 use crate::hal::{adc, audio, clock};
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use embassy_futures::select::{select, select4, Either, Either4};
+use embassy_futures::select::{select, select3, select4, Either, Either3, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as M;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -80,6 +80,12 @@ pub static AFSK_DONE: Signal<M, bool> = Signal::new();
 /// seamlessly) or to stop (None, at the release), and the equaliser its samples go through (TERM-33.16).
 #[cfg(all(feature = "tx", feature = "bench"))]
 pub static TXTEST: Signal<M, Option<(ferrite_core::txtest::Gen, ferrite_core::txeq::Eq)>> = Signal::new();
+/// M17-1, DMR-1: the digital mode's generator to play on DAC1, from the Radio task's data key-up, and its end
+/// (true when the whole transmission, EoT/slots included, went out).
+#[cfg(feature = "tx")]
+pub static DIGI_TX: Signal<M, ferrite_core::digitx::DigiGen> = Signal::new();
+#[cfg(feature = "tx")]
+pub static DIGI_DONE: Signal<M, bool> = Signal::new();
 /// One capture half, ms (the blocks [`audio::ADC_HALF`] marks: 8 ms, decision 358).
 const HALF_MS: u32 = BLOCK_IN as u32 * 1_000 / ferrite_core::audio::ADC_HZ;
 /// SSTV-2: received rows for the UI task, a ring of four (it takes each within a few ms; rows come 75 ms apart at
@@ -559,7 +565,17 @@ pub async fn task() {
                 Either::Second(()) => None,
             }
         };
-        match select4(DSP.receive(), half, select(AFSK_TX.wait(), SSTV_TX.wait()), test).await {
+        let digi_tx = async {
+            #[cfg(feature = "tx")]
+            {
+                DIGI_TX.wait().await
+            }
+            #[cfg(not(feature = "tx"))]
+            {
+                core::future::pending::<core::convert::Infallible>().await
+            }
+        };
+        match select4(DSP.receive(), half, select3(AFSK_TX.wait(), SSTV_TX.wait(), digi_tx), test).await {
             Either4::First(DspCmd::SstvForce(vis)) => slot.sstv_force(vis, sstv_found),
             Either4::First(cmd @ (DspCmd::Decoder(_) | DspCmd::Audio(_) | DspCmd::Meter(_) | DspCmd::Squelch(_) | DspCmd::Sstv(_) | DspCmd::Acars(_))) => {
                 match cmd {
@@ -740,7 +756,7 @@ pub async fn task() {
                     audio::capture_start();
                 }
             }
-            Either4::Third(Either::Second(send)) => {
+            Either4::Third(Either3::Second(send)) => {
                 // SSTV-5: the picture out of DAC1; the capture (SSTV's own, on its screen) back after
                 if capturing {
                     audio::capture_stop();
@@ -755,7 +771,7 @@ pub async fn task() {
                 SSTV_DONE.signal(whole);
                 crate::chan::TERM_WAKE.signal(());
             }
-            Either4::Third(Either::First(frame)) => {
+            Either4::Third(Either3::First(frame)) => {
                 if capturing {
                     audio::capture_stop();
                 }
@@ -777,6 +793,25 @@ pub async fn task() {
                 capturing = want;
                 AFSK_DONE.signal(true);
                 crate::chan::TERM_WAKE.signal(()); // the UI task's APRS unkeys now, not at its next 20 ms pass
+            }
+            #[cfg(not(feature = "tx"))]
+            Either4::Third(Either3::Third(never)) => match never {},
+            #[cfg(feature = "tx")]
+            Either4::Third(Either3::Third(gen)) => {
+                if capturing {
+                    audio::capture_stop();
+                }
+                // M17-1, DMR-1: the digital transmission out of DAC1; the capture (never with a key-up) back
+                // after it. The Radio task unkeys when DIGI_DONE says it is out.
+                OwnFrame(play_digi(gen)).await;
+                if capturing {
+                    clock::for_audio().await;
+                    adc::init();
+                    dec = decim(listen, running);
+                    audio::capture_start();
+                }
+                DIGI_DONE.signal(true);
+                crate::chan::TERM_WAKE.signal(());
             }
         }
     }
@@ -941,6 +976,37 @@ async fn play_sstv(s: ferrite_core::sstv::Send) -> bool {
     }
     audio::play_stop();
     !stopped
+}
+
+/// M17-1, DMR-1: one digital transmission out of DAC1, a sample at a time: both halves filled, then each half
+/// refilled as it goes out; mid-scale after the last sample, and stopped once two silent halves have played.
+#[cfg(feature = "tx")]
+async fn play_digi(mut g: ferrite_core::digitx::DigiGen) -> bool {
+    let fill = |half: usize, g: &mut ferrite_core::digitx::DigiGen| -> bool {
+        let mut more = true;
+        for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
+            let s = if more { g.next_sample() } else { None };
+            more &= s.is_some();
+            d.store(to_dac(s.unwrap_or(0)), Relaxed);
+        }
+        more
+    };
+    let mut more = fill(0, &mut g) && fill(1, &mut g);
+    clock::for_audio().await; // PWR-26.4
+    audio::DAC_HALF.reset();
+    audio::play_start();
+    let mut tail = 2;
+    while tail > 0 {
+        let half = audio::DAC_HALF.wait().await as usize;
+        if more {
+            more = fill(half, &mut g);
+        } else {
+            fill(half, &mut g);
+            tail -= 1;
+        }
+    }
+    audio::play_stop();
+    true
 }
 
 /// TERM-33, TERM-34: the test signal out of DAC1 until [`TXTEST`] says stop (None); a new generator (Some) takes

@@ -51,7 +51,7 @@ use embassy_time::{Instant, Timer};
 use ferrite_core::freq::{self, mhz, Freq10};
 #[cfg(feature = "bench")]
 use ferrite_core::msg::{bk_write_refused, DebugAns, DebugReq};
-use ferrite_core::msg::{BroadcastCmd, DigiSmsPart, LiveAll, ModeLive, Param, RadioCmd, SameDecoded, SiOpts, SmsAsm, SmsEntry, SLOTS};
+use ferrite_core::msg::{BroadcastCmd, DigiCfg, DigiSmsPart, LiveAll, ModeLive, Param, RadioCmd, SameDecoded, SiOpts, SmsAsm, SmsEntry, SLOTS};
 use ferrite_core::chipown::{Act, Owners, Use};
 use ferrite_core::same_rx::{Assembler, Repeats, Step};
 #[cfg(feature = "bench")]
@@ -279,6 +279,14 @@ struct Radio {
     /// M17-1, DMR-1: the short message the SMS screen's parts are building, part 0 starting one (a command is 8
     /// bytes, so a message comes a few characters at a time). It goes to [`LiveAll::digi`]'s ring as pending.
     sms_asm: SmsAsm,
+    /// M17-1, DMR-1: the digital transmit settings from the UI's [`RadioCmd::DigiCfg`] chunks (sent just before
+    /// [`RadioCmd::DigiSend`]): DMR's ID, talkgroup, colour code and timeslot, M17's source and destination.
+    digi_id: u32,
+    digi_tg: u32,
+    digi_cc: u8,
+    digi_ts: u8,
+    digi_m17_src: [u8; 6],
+    digi_m17_dst: [u8; 6],
     save: RxSleep,
     path: Path,
     /// The path machine muted the receiver (around a relay move or while keyed): the squelch doesn't open the
@@ -586,8 +594,9 @@ struct Tx {
     #[cfg(feature = "bench")]
     test: Option<ferrite_core::txtest::Arm>,
     test_regs: Option<(u8, radio_chip::TestRegs)>,
-    /// TERM-33.15, TERM-33.16: what `bypass` and an equaliser changed on the keyed chip (and what was there).
-    #[cfg(feature = "bench")]
+    /// TERM-33.15, TERM-33.16, M17-1, DMR-1: what `bypass`/the limiter bypass and an equaliser changed on the
+    /// keyed chip (and what was there).
+    #[cfg(feature = "tx")]
     test_extra: Option<(u8, radio_chip::ExtraRegs)>,
     #[cfg(feature = "bench")]
     test_playing: bool,
@@ -946,6 +955,12 @@ pub async fn task() {
         chips: 0,
         live: LiveAll::default(),
         sms_asm: SmsAsm::default(),
+        digi_id: 0,
+        digi_tg: 1,
+        digi_cc: 1,
+        digi_ts: 1,
+        digi_m17_src: [0; 6],
+        digi_m17_dst: [0; 6],
         save: RxSleep::new(DEFAULT_SAVE, now_ms()),
         temp: (None, None),
         lease: ferrite_core::lease::Lease::new(),
@@ -1085,7 +1100,7 @@ pub async fn task() {
             #[cfg(feature = "bench")]
             test: None,
             test_regs: None,
-            #[cfg(feature = "bench")]
+            #[cfg(feature = "tx")]
             test_extra: None,
             #[cfg(feature = "bench")]
             test_playing: false,

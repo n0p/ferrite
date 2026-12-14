@@ -241,6 +241,22 @@ pub enum RadioCmd {
     /// characters. The UI task hands the parts to the Radio task's ring ([`LiveAll::digi`]) as
     /// [`SmsEntry::PENDING`]: no transmission exists yet, so the message waits there and nothing keys up.
     DigiSms(DigiSmsPart),
+    /// M17-1, DMR-1: one of the digital modes' transmit settings, packed into 8 bytes (`DigiCfg`, a field
+    /// number and a 48-bit value; sent just before [`RadioCmd::DigiSend`]).
+    DigiCfg(DigiCfg),
+    /// M17-1, DMR-1: send the newest pending short message of this mode ([`SmsEntry::M17`] or
+    /// [`SmsEntry::DMR`]) as a data key-up: the Radio task keys, plays the mode's generator on DAC1, unkeys
+    /// without tail and clears the message's pending mark once it is out.
+    DigiSend(u8),
+}
+
+/// One digital-mode transmit setting for [`RadioCmd::DigiCfg`]: its field ([`crate::digitx`]'s `DigiCfg::*`
+/// numbers) and the 48-bit value, big-endian for an M17 address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DigiCfg {
+    pub what: u8,
+    /// The 48-bit value, big endian; 7 bytes with `what`, so a [`RadioCmd`] still fits in 8.
+    pub b: [u8; 6],
 }
 
 /// [`RadioCmd::DigiSms`]'s part: what the SMS screen writes into the ring, a few characters a command.
@@ -619,7 +635,7 @@ pub const SMS_TEXT: usize = 32;
 pub struct SmsEntry {
     /// The mode: [`SmsEntry::M17`] or [`SmsEntry::DMR`].
     pub mode: u8,
-    /// [`SmsEntry::PENDING`] (written here, no transmission exists yet) and [`SmsEntry::CUT`].
+    /// [`SmsEntry::PENDING`] (written here, not sent yet), [`SmsEntry::CUT`] and [`SmsEntry::SENT`].
     pub flags: u8,
     /// Seconds since power-on when it came or was written (wrapping).
     pub at: u16,
@@ -648,6 +664,8 @@ impl SmsEntry {
     pub const PENDING: u8 = 1;
     /// The text was longer than [`SMS_TEXT`] and is kept cut.
     pub const CUT: u8 = 2;
+    /// Written here and sent: the Radio task's `DigiSend` finished and cleared [`SmsEntry::PENDING`].
+    pub const SENT: u8 = 4;
 
     /// An entry with `text`, `mode` and `flags` (`at` in seconds since power-on).
     pub fn new(mode: u8, flags: u8, at: u16, text: &[u8]) -> SmsEntry {
@@ -697,6 +715,10 @@ impl SmsEntry {
     pub fn cut(&self) -> bool {
         self.flags & SmsEntry::CUT != 0
     }
+
+    pub fn sent(&self) -> bool {
+        self.flags & SmsEntry::SENT != 0
+    }
 }
 
 /// The ring of short messages, newest first for its readers: eight entries, the ninth pushed over the oldest.
@@ -743,6 +765,22 @@ impl SmsRing {
     /// Empty every entry (a test's, or the radio's at power-on through [`SmsRing::default`]).
     pub fn clear(&mut self) {
         *self = SmsRing::default();
+    }
+
+    /// The index (newest first) of the newest message of `mode` waiting to go ([`SmsEntry::PENDING`]).
+    pub fn pending_at(&self, mode: u8) -> Option<usize> {
+        (0..self.len()).find(|&i| self.get(i).is_some_and(|e| e.mode == mode && e.pending()))
+    }
+
+    /// Clears [`SmsEntry::PENDING`] on the entry at `i` (newest first): the Radio task's transmission of it
+    /// finished and the message was sent. `false` if there is no such entry.
+    pub fn mark_sent(&mut self, i: usize) -> bool {
+        if i >= self.len() {
+            return false;
+        }
+        let k = (self.head as usize + SMS_RING - 1 - i) % SMS_RING;
+        self.entries[k].flags = (self.entries[k].flags & !SmsEntry::PENDING) | SmsEntry::SENT;
+        true
     }
 }
 
@@ -1715,6 +1753,17 @@ mod tests {
         assert_eq!(r.get(0).unwrap().text(), b"nine");
         assert_eq!(r.get(SMS_RING - 1).unwrap().text(), b"B", "the oldest went");
         assert!(r.get(SMS_RING).is_none());
+        // The Radio task's newest pending message of a mode, and marking it sent clears PENDING and sets SENT.
+        r.push(SmsEntry::new(SmsEntry::M17, SmsEntry::PENDING, 9, b"older"));
+        r.push(SmsEntry::new(SmsEntry::DMR, SmsEntry::PENDING, 10, b"newer"));
+        assert_eq!(r.pending_at(SmsEntry::DMR), Some(0));
+        assert_eq!(r.pending_at(SmsEntry::M17), Some(1));
+        assert!(r.mark_sent(0));
+        let e = r.get(0).unwrap();
+        assert!(!e.pending() && e.sent() && e.text() == b"newer");
+        let older = r.pending_at(SmsEntry::DMR).expect("the earlier DMR message still waits");
+        assert_eq!(r.get(older).unwrap().text(), b"nine");
+        assert!(r.pending_at(SmsEntry::M17).is_some());
         r.clear();
         assert!(r.is_empty());
     }

@@ -216,8 +216,8 @@ fn a_message_reads_with_its_marks() {
     assert!(line_starting(&ui(&t), "sms ").contains("page=\"list\""));
 }
 
-/// M17-1: writing one queues its parts for the Radio task's ring and says "TX pending": nothing keys up, and the
-/// text is never sent. Part 0 is the length and four characters; each part after it five.
+/// M17-1: writing one on a receive-only build queues its parts for the Radio task's ring and says plainly that
+/// nothing will be sent (no DigiSend, no fake). Part 0 is the length and four characters; each part after it five.
 #[test]
 fn writing_queues_the_parts_as_pending() {
     let mut t = T::new();
@@ -243,7 +243,8 @@ fn writing_queues_the_parts_as_pending() {
     t.cmds();
     t.tap(Key::Menu); // OK: queue it
     t.wait(100);
-    let parts: Vec<_> = t.cmds().into_iter().filter(|c| matches!(c, RadioCmd::DigiSms(_))).collect();
+    let cmds = t.cmds();
+    let parts: Vec<_> = cmds.iter().filter(|c| matches!(c, RadioCmd::DigiSms(_))).copied().collect();
     assert_eq!(
         parts,
         [
@@ -252,8 +253,8 @@ fn writing_queues_the_parts_as_pending() {
         ]
     );
     let toast = t.app.toast.expect("a toast");
-    assert_eq!((toast.head.as_bytes(), toast.body.as_bytes()), (&b"TX pending"[..], &b"no transmission yet"[..]));
-    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { .. } | RadioCmd::TransmitData { .. })), "nothing keys up");
+    assert_eq!((toast.head.as_bytes(), toast.body.as_bytes()), (&b"No TX"[..], &b"no TX in this build"[..]));
+    assert!(!cmds.iter().any(|c| matches!(c, RadioCmd::Transmit { .. } | RadioCmd::TransmitData { .. } | RadioCmd::DigiSend(_))), "nothing keys up");
     assert!(line_starting(&ui(&t), "sms ").contains("page=\"list\""), "back on the list");
     assert!(t.app.text.is_empty(), "the text buffer is ready for the next one");
 
@@ -273,6 +274,46 @@ fn writing_queues_the_parts_as_pending() {
     let toast = t.app.toast.expect("a toast");
     assert_eq!(toast.head.as_bytes(), b"No destination");
     assert!(matches!(t.app.screen(), Screen::Sms(s) if s.page == COMPOSE), "still writing");
+}
+
+/// M17-1: on a transmit build writing one queues its parts, then the mode's settings (source and destination
+/// addresses), the transmit plan and `DigiSend`; the Radio task keys, plays and unkeys. The toast says it sends.
+#[test]
+fn writing_sends_the_m17_message_in_a_tx_build() {
+    let mut t = T::new();
+    t.app.radio.tx_built = true;
+    t.app.set.set_callsign(b"AB1CD");
+    t.app.set.m17_dst = settings_text("VE7ABC");
+    t.app.screen = Screen::Sms(Sms { page: COMPOSE, ..Sms::list(SmsEntry::M17) });
+    t.app.text.clear();
+    t.wait(100);
+    t.tap(Key::Hash);
+    t.tap(Key::Hash);
+    for d in b"123456" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.cmds();
+    t.tap(Key::Menu);
+    t.wait(100);
+    let cmds = t.cmds();
+    let parts: Vec<_> = cmds.iter().filter(|c| matches!(c, RadioCmd::DigiSms(_))).copied().collect();
+    assert_eq!(parts.len(), 2, "123456 split as 4 + 2: {parts:?}");
+    let cfgs: Vec<_> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            RadioCmd::DigiCfg(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cfgs.len(), 2, "M17 source and destination: {cfgs:?}");
+    let src = ferrite_core::digitx::m17_address("AB1CD").unwrap();
+    let dst = ferrite_core::digitx::m17_address("VE7ABC").unwrap();
+    assert_eq!(cfgs[0], ferrite_core::msg::DigiCfg::pack(ferrite_core::msg::DigiCfg::M17_SRC, ferrite_core::digitx::addr_value(&src)));
+    assert_eq!(cfgs[1], ferrite_core::msg::DigiCfg::pack(ferrite_core::msg::DigiCfg::M17_DST, ferrite_core::digitx::addr_value(&dst)));
+    assert!(cmds.iter().any(|c| matches!(c, RadioCmd::TxPlan { .. })), "the transmit plan goes before the send");
+    assert!(cmds.iter().any(|c| matches!(c, RadioCmd::DigiSend(m) if *m == SmsEntry::M17)), "the send command");
+    let toast = t.app.toast.expect("a toast");
+    assert_eq!(toast.head.as_bytes(), b"Sending");
 }
 
 /// M17-1: nothing written is nothing queued (OK on an empty text says so and stays).

@@ -31,6 +31,7 @@ pub mod strtab;
 pub mod stuck;
 pub mod dcs;
 pub mod decoders;
+pub mod digitx;
 pub mod dtmfrx;
 #[cfg(feature = "bench")]
 pub mod fskbench;

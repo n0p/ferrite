@@ -2,14 +2,15 @@
 //! newest first, one mode's at a time; one of them read whole, with the marks it came with (waiting to go, kept
 //! cut); and writing one, a few characters a [`RadioCmd::DigiSms`] part.
 //!
-//! A message written here is **not** sent: its parts go into the Radio task's ring as [`SmsEntry::PENDING`], the
-//! list shows it with its mark, and the toast says "TX pending" — no transmission exists until the Radio task's
-//! short-data key-up does. The text is the App's one text buffer (`app.text`, 16 characters), as the multi-tap
+//! A message written here goes into the Radio task's ring as [`SmsEntry::PENDING`] parts, then as its mode's
+//! settings ([`RadioCmd::DigiCfg`]), the transmit plan and [`RadioCmd::DigiSend`]: in a transmit build the Radio
+//! task keys, plays the mode's burst on DAC1 and marks it sent; in a receive-only build the toast says plainly
+//! that nothing will be sent. The text is the App's one text buffer (`app.text`, 16 characters), as the multi-tap
 //! editor's is: writing a message costs the App no buffer of its own.
 //!
 //! List: ▲▼ and the knob move, OK reads, hold MENU the options, BACK back. A message: ◀▶ the newer and older one,
 //! OK writes a new one, BACK the list. Writing: digits multi-tap, # case, * space, BACK deletes (and leaves when
-//! empty), OK queues the parts.
+//! empty), OK queues and sends the parts.
 
 use super::lists::*;
 use super::shared::*;
@@ -19,7 +20,8 @@ use crate::hints;
 use crate::keys::{KeyEvent, Press};
 use crate::{App, Screen};
 use ferrite_core::keys::Key;
-use ferrite_core::msg::{Device, DigiSmsPart, LiveAll, RadioCmd, SmsEntry, SMS_TEXT};
+use ferrite_core::digitx::{addr_value, m17_address};
+use ferrite_core::msg::{Device, DigiCfg, DigiSmsPart, LiveAll, RadioCmd, SmsEntry, SMS_TEXT};
 use ferrite_ui::assets::*;
 use ferrite_ui::gfx::*;
 use ferrite_ui::panel::Panel;
@@ -144,8 +146,10 @@ impl Sms {
         Screen::Sms(Sms { page: COMPOSE, case: 0, key: 0, taps: 0, at: 0, ..self })
     }
 
-    /// OK while writing: the text goes to the Radio task's ring as [`RadioCmd::DigiSms`] parts, a message that is
-    /// **pending** (nothing keys up). Refused with nothing written or no destination, and said so.
+    /// OK while writing: the text goes to the Radio task's ring as [`RadioCmd::DigiSms`] parts (a message that is
+    /// **pending** until it goes out), then its mode's settings ([`RadioCmd::DigiCfg`]), the transmit plan and
+    /// [`RadioCmd::DigiSend`]. A receive-only build says so plainly and sends nothing; nothing written or no
+    /// destination is refused and said so.
     fn send(self, app: &mut App) -> Screen {
         let mode = self.mode;
         let t = app.text.as_bytes();
@@ -155,6 +159,10 @@ impl Sms {
         }
         if mode != SmsEntry::DMR && app.set.m17_dst.is_empty() {
             app.show_toast(b"No destination", b"M17 options", false);
+            return Screen::Sms(self);
+        }
+        if mode != SmsEntry::DMR && core::str::from_utf8(app.set.m17_dst.as_bytes()).ok().and_then(m17_address).is_none() {
+            app.show_toast(b"Bad destination", b"M17 options", false);
             return Screen::Sms(self);
         }
         // Part 0: the length and the first four characters; each part after it five more (M17-1).
@@ -178,7 +186,30 @@ impl Sms {
             part = part.saturating_add(1);
         }
         app.text.clear();
-        app.toast_t(b"TX pending", txt!("no transmission yet"));
+        if !app.radio.tx_built {
+            app.toast_t(b"No TX", txt!("no TX in this build"));
+            return Screen::Sms(Sms { page: LIST, n: 0, cur: Cursor::default(), case: 0, key: 0, taps: 0, at: 0, ..self });
+        }
+        // The mode's settings, just before the send: DMR ID, talkgroup and colour code/timeslot; M17 source and
+        // destination. The source callsign falls back to N0CALL when none is set or it isn't an M17 address.
+        if mode == SmsEntry::DMR {
+            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_ID, app.set.dmr_id as u64)));
+            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_TG, app.set.dmr_tg as u64)));
+            let cc_ts = (app.set.dmr_cc.min(15) as u64) | ((app.set.dmr_ts.clamp(1, 2) as u64) << 4);
+            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::DMR_CC_TS, cc_ts)));
+        } else {
+            let src = core::str::from_utf8(app.set.callsign.as_bytes()).ok().and_then(m17_address);
+            let src = src.or_else(|| m17_address("N0CALL")).expect("N0CALL is an M17 address");
+            let dst = core::str::from_utf8(app.set.m17_dst.as_bytes()).ok().and_then(m17_address).expect("checked above");
+            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::M17_SRC, addr_value(&src))));
+            app.out.push(RadioCmd::DigiCfg(DigiCfg::pack(DigiCfg::M17_DST, addr_value(&dst))));
+        }
+        // The transmit plan (the UI's checks: frequency, region, Extend TX), then the send itself.
+        let slot = app.active;
+        let region = ferrite_core::txplan::Region::ALL.iter().position(|&r| r == app.set.tx_region()).unwrap_or(0) as u8;
+        app.out.push(RadioCmd::TxPlan { tx: super::transmit::tx_freq(app, slot), region, extend: app.set.extend_tx, confirmed: false });
+        app.out.push(RadioCmd::DigiSend(mode));
+        app.toast_t(b"Sending", txt!("over the air"));
         Screen::Sms(Sms { page: LIST, n: 0, cur: Cursor::default(), case: 0, key: 0, taps: 0, at: 0, ..self })
     }
 
@@ -223,6 +254,8 @@ impl Sms {
             // The mark a written message carries (M17-1): it waits, nothing keyed up. A long one kept cut says so.
             if e.pending() {
                 mark.set(b"TX");
+            } else if e.sent() {
+                mark.set(b"sent");
             } else if e.cut() {
                 mark.set(b"cut");
             }
@@ -232,7 +265,7 @@ impl Sms {
                 right: when.as_bytes(),
                 sub: text.as_bytes(),
                 sub_right: mark.as_bytes(),
-                sub_c: if e.pending() || e.cut() { AMBER } else { 0 },
+                sub_c: if e.pending() || e.cut() { AMBER } else if e.sent() { GREEN } else { 0 },
                 tag_w: 26,
                 selected: i == self.cur.sel,
                 compact: true,
@@ -281,6 +314,9 @@ impl Sms {
         let col = if e.pending() {
             state.set(b"TX pending: no transmission yet");
             AMBER
+        } else if e.sent() {
+            state.set(b"Sent");
+            GREEN
         } else if e.cut() {
             state.set(b"Kept cut: longer than 32");
             AMBER
@@ -328,9 +364,9 @@ impl Sms {
             w::tag(lcd, 232, 126, super::text::MODES[self.case.min(2) as usize].as_bytes(), BLUE, BG);
         }
         let tip = if self.mode == SmsEntry::DMR {
-            txt!("Tap a key again for its next letter; # case, * space. OK queues it: DMR sends nothing yet.")
+            txt!("Tap a key again for its next letter; # case, * space. OK queues it and sends it as DMR short data.")
         } else {
-            txt!("Tap a key again for its next letter; # case, * space. OK queues it: nothing keys up.")
+            txt!("Tap a key again for its next letter; # case, * space. OK queues it and sends the M17 message.")
         };
         if app.dirty(R_HELP, Mix::new().h(&tip.0).h(&self.mode).get()) {
             super::forms::para(lcd, 8, 150, 224, 4, 17, crate::text::load(tip).as_bytes(), &UI_12, SUB, BG);

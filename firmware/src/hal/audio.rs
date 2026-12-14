@@ -101,6 +101,9 @@ pub static DAC_HALF: Signal<M, u8> = Signal::new();
 /// Halves the DSP task didn't take in time (it was busy): a capture overrun, a block of audio lost (APRS-56.4: the
 /// readback's `decode` line, `late`).
 pub static ADC_LATE: AtomicU32 = AtomicU32::new(0);
+/// Playback halves the DSP task didn't take in time (it was busy): the half just played was repeated (the DMA
+/// still reads the same buffer), a DAC underrun counted for the transmit bench.
+pub static DAC_LATE: AtomicU32 = AtomicU32::new(0);
 /// The cycle count when the last capture half was announced: the DSP task's wake-up delay (APRS-56.4).
 pub static ADC_AT: AtomicU32 = AtomicU32::new(0);
 /// The capture runs (between [`capture_start`] and [`capture_stop`]).
@@ -234,6 +237,9 @@ pub fn play_stop() {
 pub fn dac_isr() {
     let sts = rd(DMA2 + DMA_STS);
     wr(DMA2 + DMA_CLR, flags(3));
+    if DAC_HALF.signaled() {
+        DAC_LATE.fetch_add(1, Relaxed);
+    }
     DAC_HALF.signal(if sts & half_flag(3) != 0 { 0 } else { 1 });
 }
 

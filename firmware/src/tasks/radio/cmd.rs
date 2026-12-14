@@ -151,6 +151,10 @@ impl Radio {
             }
             #[cfg(feature = "tx")]
             RadioCmd::TransmitData { slot, power, on } => self.transmit(slot, on, Some(power)).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::DigiSend(mode) => self.digi_send(mode).await,
+            #[cfg(not(feature = "tx"))]
+            RadioCmd::DigiSend(_) => {}
             _ => {}
         }
     }
@@ -285,8 +289,9 @@ impl Radio {
             }
             RadioCmd::Squelch(l) => self.param(self.active, Param::Squelch, l as i32),
             // M17-1, DMR-1: a part of the message the SMS screen writes; the whole of it goes to the ring when its
-            // last part is in (`digi`). No transmission exists yet, so nothing is keyed.
+            // last part is in (`digi`). `DigiCfg` carries the mode's settings just before its `DigiSend`.
             RadioCmd::DigiSms(p) => self.digi_sms(&p, now_s()),
+            RadioCmd::DigiCfg(c) => self.digi_cfg(&c),
             RadioCmd::BcastSlot(s) => self.bcast_slot = s,
             RadioCmd::HfSeek { up } => self.hf_seek(up),
             RadioCmd::SiOpts(o) => {

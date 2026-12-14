@@ -515,7 +515,7 @@ impl Radio {
         // TERM-33: a test's audio off and the `flat` or `data` registers back (an APRS burst's too), on the chip
         // that was keyed.
         self.test_audio_off();
-        #[cfg(feature = "bench")]
+        #[cfg(feature = "tx")]
         if let Some((n, r)) = self.tx.test_extra.take().filter(|(n, _)| self.has(*n)) {
             radio_chip::tx_test_extra_restore(&mut self.chip(n), &r);
         }
