@@ -36,9 +36,6 @@ udsp = { path = "digimodes/udsp" }
 udsc = { path = "digimodes/udsc" }
 uaprs = { path = "digimodes/uaprs", default-features = false }
 usstv = { path = "digimodes/usstv" }
-u4fsk = { path = "digimodes/u4fsk" }
-um17 = { path = "digimodes/um17" }
-udmr = { path = "digimodes/udmr" }
 
 [profile.release]
 opt-level = "z"
