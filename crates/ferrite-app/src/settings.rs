@@ -428,6 +428,18 @@ pub struct Settings {
     pub preemph: bool,
     pub rx_hpf: bool,
     pub deemph: bool,
+    /// DMR (digimodes/udmr): the subscriber ID sent as the source, 24 bits used (0: none set yet). Stored at the
+    /// record's end, with the four below, in [`crate::persist`]'s order: an older record reads the defaults.
+    pub dmr_id: u32,
+    /// DMR: the colour code of the channel worked, 0-15; 1 by default. A stored value past 15 reads 1
+    /// ([`Settings::sanitize`]).
+    pub dmr_cc: u8,
+    /// DMR: the timeslot worked, 1 or 2; TS1 by default. A stored value that isn't either reads TS1.
+    pub dmr_ts: u8,
+    /// DMR: the talkgroup called, 24 bits; 1 (the usual calling group) by default.
+    pub dmr_tg: u32,
+    /// M17 (digimodes/um17): the destination, a callsign or the broadcast address; empty until set.
+    pub m17_dst: Text<10>,
 }
 
 /// 0 9 1 4 (KEY-7.7): what PTT B does. Only these two for now; a tool or quick setting may join them later.
@@ -705,6 +717,11 @@ impl Settings {
         preemph: true,
         rx_hpf: true,
         deemph: true,
+        dmr_id: 0,
+        dmr_cc: 1,
+        dmr_ts: 1,
+        dmr_tg: 1,
+        m17_dst: Text::EMPTY,
     };
 
     /// Values a stored or linked record may hold out of range, brought back in (load_settings, the link's
@@ -780,6 +797,16 @@ impl Settings {
         if self.theme_color as usize >= COLORS.len() {
             self.theme_color = Self::DEFAULT.theme_color; // DISP-18.2
         }
+        // DMR: a damaged record's colour code and timeslot back in the air interface's ranges, and the ID and the
+        // talkgroup to the 24 bits they are sent in.
+        if self.dmr_cc > 15 {
+            self.dmr_cc = Self::DEFAULT.dmr_cc;
+        }
+        if !(1..=2).contains(&self.dmr_ts) {
+            self.dmr_ts = Self::DEFAULT.dmr_ts;
+        }
+        self.dmr_id &= 0x00FF_FFFF;
+        self.dmr_tg &= 0x00FF_FFFF;
     }
 
     /// TONE-21: the talk permit sequence as the Radio task plays it: the steps, or none while it is off.

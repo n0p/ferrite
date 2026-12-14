@@ -1390,3 +1390,64 @@ fn save_buffer_fits_the_payload() {
     assert!(st.load_settings(&mut b));
     assert_eq!(b.callsign.0, *b"VA7TST\0\0\0\0");
 }
+
+/// The digital modes' settings are the settings record's last bytes: a payload from v0.9.14, cut to its length (its
+/// first two bytes are the settings' length, and the slots follow as they did), loads through the store with the
+/// new fields at their defaults and every other setting as it was saved. A damaged colour code or timeslot in it
+/// reads the defaults too: `load_settings` sanitizes.
+#[test]
+fn a_0_9_14_payload_loads_the_digital_modes_defaults() {
+    use ferrite_app::persist::Sink;
+    use ferrite_app::settings::Text;
+    use ferrite_store::io::Flash;
+
+    /// The digital modes' bytes at the settings' end: DMR's ID (4), colour code, timeslot, talkgroup (4) and M17's
+    /// destination (10).
+    const DMR_M17: usize = 4 + 1 + 1 + 4 + 10;
+
+    struct V(Vec<u8>);
+    impl Sink for V {
+        fn put(&mut self, b: &[u8]) {
+            self.0.extend_from_slice(b);
+        }
+    }
+    let mut a = app();
+    a.settings_mut().set_callsign(b"va7tst");
+    a.settings_mut().theme_color = 3;
+    a.settings_mut().mic_gain = 3;
+    a.settings_mut().dmr_id = 0x0012_3456;
+    a.settings_mut().dmr_cc = 9;
+    a.settings_mut().dmr_ts = 2;
+    a.settings_mut().dmr_tg = 12_345;
+    a.settings_mut().m17_dst = Text(*b"ALL\0\0\0\0\0\0\0");
+    let mut p = V(Vec::new());
+    ferrite_store::store::payload(&a, &mut p);
+    let n = u16::from_le_bytes([p.0[0], p.0[1]]) as usize;
+    assert!(n > DMR_M17, "{n} bytes of settings");
+    // v0.9.14's payload: the settings' length 20 less, the settings without those bytes, the slots as they were.
+    let mut old = p.0[..2 + n - DMR_M17].to_vec();
+    old[..2].copy_from_slice(&((n - DMR_M17) as u16).to_le_bytes());
+    old.extend_from_slice(&p.0[2 + n..]);
+    // A chip with a layout header, as a 0.9.14 radio's is, and this record as its newest.
+    let f = Flash::new(unmount(mount(SimFlash::new())));
+    ferrite_store::settings::save(&f, &old).expect("the record written");
+    let s = mount(f.into_inner());
+    let mut b = Settings::DEFAULT;
+    assert!(s.load_settings(&mut b), "the old payload loads");
+    let want = Settings { dmr_id: 0, dmr_cc: 1, dmr_ts: 1, dmr_tg: 1, m17_dst: Text::EMPTY, ..*a.settings() };
+    assert_eq!(b, want, "every setting it holds loads as saved, the new ones at their defaults");
+    assert_eq!((b.callsign.as_bytes(), b.theme_color, b.mic_gain), (&b"VA7TST"[..], 3, 3), "spot checks");
+    // A record that does carry them, damaged: a colour code past 15 and a timeslot that isn't 1 or 2 read the
+    // defaults; the ID and the talkgroup beside them load as saved.
+    let mut bad = p.0.clone();
+    let at = 2 + n - DMR_M17; // where the digital modes start in the payload
+    bad[at + 4] = 200;
+    bad[at + 5] = 3;
+    let f = Flash::new(unmount(s));
+    ferrite_store::settings::save(&f, &bad).expect("the damaged record written");
+    let s = mount(f.into_inner());
+    let mut c = Settings::DEFAULT;
+    assert!(s.load_settings(&mut c));
+    assert_eq!((c.dmr_cc, c.dmr_ts), (1, 1), "out of range: the defaults");
+    assert_eq!((c.dmr_id, c.dmr_tg), (0x0012_3456, 12_345), "the fields beside them load as saved");
+}

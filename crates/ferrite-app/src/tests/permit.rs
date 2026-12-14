@@ -93,7 +93,7 @@ fn tone_21_round_trips() {
     b.load(&mut SliceSource(&v.0));
     assert_eq!((b.permit_on, b.permit_hz, b.permit_ms), (a.permit_on, a.permit_hz, a.permit_ms));
     let mut old = crate::settings::Settings::DEFAULT;
-    old.load(&mut SliceSource(&v.0[..v.0.len() - crate::persist::PERMIT_BYTES - crate::persist::KEYS_DIM_AF_BYTES]));
+    old.load(&mut SliceSource(&v.0[..v.0.len() - crate::persist::DMR_M17_BYTES - crate::persist::PERMIT_BYTES - crate::persist::KEYS_DIM_AF_BYTES]));
     assert_eq!((old.permit_on, old.permit_hz), (false, crate::settings::Settings::DEFAULT.permit_hz));
     assert_eq!((old.air_freq, old.email_more, old.owner_line(2)), (true, a.email_more, a.owner_line(2)), "the older record's own end in place");
 }
@@ -122,7 +122,7 @@ fn keys_dim_filters_round_trip() {
     b.load(&mut SliceSource(&v.0));
     assert_eq!(b, a);
     let mut old = crate::settings::Settings::DEFAULT;
-    old.load(&mut SliceSource(&v.0[..v.0.len() - crate::persist::KEYS_DIM_AF_BYTES]));
+    old.load(&mut SliceSource(&v.0[..v.0.len() - crate::persist::DMR_M17_BYTES - crate::persist::KEYS_DIM_AF_BYTES]));
     let d = crate::settings::Settings::DEFAULT;
     assert_eq!((old.ptt_b, old.dim, old.dim_off), (d.ptt_b, d.dim, d.dim_off));
     assert_eq!(old.audio_filters(), ferrite_core::msg::AudioFilters::STOCK);

@@ -152,7 +152,7 @@ fn closed_tool_clears_and_old_record_reads_home() {
     let mut v = V(Vec::new());
     s.save(&mut v);
     let mut old = crate::settings::Settings::DEFAULT;
-    old.load(&mut SliceSource(&v.0[..v.0.len() - 3 - 20 - crate::persist::PERMIT_BYTES - crate::persist::KEYS_DIM_AF_BYTES])); // before the tool, 0 7 1 2's colour, 0 7 3 4, the e-mail's rest (20) and the talk permit
+    old.load(&mut SliceSource(&v.0[..v.0.len() - 3 - 20 - crate::persist::DMR_M17_BYTES - crate::persist::PERMIT_BYTES - crate::persist::KEYS_DIM_AF_BYTES])); // before the tool, 0 7 1 2's colour, 0 7 3 4, the e-mail's rest (20), the talk permit, PTT B, Dim and the filters, and the digital modes
     assert_eq!(old.resume_tool, 0);
 }
 
