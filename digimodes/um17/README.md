@@ -13,8 +13,8 @@ Part of [udigimodes](../../README.md), digital-mode libraries for microcontrolle
 [Ferrite](../../README.md), free firmware for the Radtel RT-950 Pro handheld.
 
 Status: **prototype, 0.1**. Checked against the vectors the M17 specification prints (callsigns, CRC, the interleaver
-table, the Golay generating matrix) and against itself in both directions, clean and with noise. Not yet on a radio,
-and not yet against another implementation on the air.
+table, the Golay generating matrix, the randomizer sequence) and against itself in both directions, clean and with
+noise. Not yet on a radio, and not yet against another implementation on the air.
 
 ## At a glance
 
@@ -88,11 +88,16 @@ The transmitter, per frame type:
    the 272.
 5. **Interleaving**: bit `x` becomes bit `(45x + 92x^2) mod 368`, which spreads a burst of errors and separates the
    bits of each Golay codeword.
+6. **Randomizing**: every one of the 368 bits is XORed with the specification's 46-byte sequence (Appendix B), which
+   is exactly one payload long and starts again at every frame. It happens here, after the interleaver, because that
+   is where the physical layer does it (§1.4.4); no frame type escapes it, the LSF included (§2.7). A long run of
+   equal payload bits would otherwise go out as a long run of one symbol, with nothing for a receiver's timing loop
+   and all of the energy at one frequency.
 
-The receiver undoes each step: deinterleave, Golay for the LICH (three errors per codeword, hard decisions),
-depuncture with erasures where bits were dropped, and a soft-decision Viterbi decoder (16 states, 244 survivors, one
-path metric per state). The LSF's CRC and the packet's CRC are the last word: a frame that arrives wrong is dropped,
-not handed over.
+The receiver undoes each step: derandomize, deinterleave, Golay for the LICH (three errors per codeword, hard
+decisions), depuncture with erasures where bits were dropped, and a soft-decision Viterbi decoder (16 states, 244
+survivors, one path metric per state). The LSF's CRC and the packet's CRC are the last word: a frame that arrives
+wrong is dropped, not handed over.
 
 Callsigns: up to nine characters of a 40-symbol alphabet (space, A-Z, 0-9, `-`, `/`, `.`) in the 48-bit DST and SRC
 fields, read last character first; `@ALL` is the broadcast address, `#` and up to eight characters a hash address.
@@ -109,6 +114,10 @@ cargo test -p um17
   in every codeword (9.5 million decodes); four errors are reported, not guessed at.
 - Code: known output vectors for the encoder, every block length from 1 to 64 bits, all three puncturing schemes
   bit for bit, and the interleaver against the specification's table.
+- Randomizer: the specification's sequence (its first and last bytes, and an all-zero payload coming out as the
+  sequence itself), the round trip over every length, a run of 368 equal bits turned into 176 ones with a longest run
+  of 9, and the placement: a payload with the randomizer undone is the interleaver's output bit for bit, and the
+  Type 4 bits without it decode as nothing.
 - Frames: fields where they belong, round trips through the air, one error always corrected and a handful usually,
   and every wrong frame either dropped or exact. Packets: splitting and reassembly from 1 to 823 bytes, a lost frame
   (the counter says so, or the CRC does), and a bit wrong.

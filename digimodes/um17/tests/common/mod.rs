@@ -56,18 +56,14 @@ impl Rng {
 
 /// A payload of hard bits as the demodulator would hand it over at full confidence.
 pub fn soft(payload: &[u8; PAYLOAD_BYTES]) -> [Soft; PAYLOAD_BITS] {
-    let mut s = [0; PAYLOAD_BITS];
-    for i in 0..PAYLOAD_BITS {
-        s[i] = sure(bits::get(payload, i));
-    }
-    s
+    core::array::from_fn(|i| sure(bits::get(payload, i)))
 }
 
 /// The hard bits of a soft payload.
 pub fn hard(soft: &[Soft; PAYLOAD_BITS]) -> [u8; PAYLOAD_BYTES] {
     let mut b = [0u8; PAYLOAD_BYTES];
-    for i in 0..PAYLOAD_BITS {
-        bits::set(&mut b, i, um17::hard(soft[i]));
+    for (i, s) in soft.iter().enumerate() {
+        bits::set(&mut b, i, um17::hard(*s));
     }
     b
 }

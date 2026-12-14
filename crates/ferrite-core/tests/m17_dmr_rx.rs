@@ -62,11 +62,19 @@ fn samples(syms: &[i8], cfg: TxConfig) -> Vec<i16> {
     out
 }
 
-/// The alternating outer symbols a receiver's timing loop pulls in on (M17's preamble is sixteen of them on the
-/// air; these tests give it sixty, so the frame after it starts on a settled loop and level).
+/// The alternating outer symbols a receiver's timing loop pulls in on, before a transmission: the specification's
+/// preamble is at least 40 ms of them, 192 symbols (M17 spec Part I §1.4.1), and that is what these tests send. The
+/// 16 bits that follow it are the sync burst, 8 symbols, not a preamble.
 fn preamble(cfg: TxConfig, n: usize) -> Vec<i16> {
     let syms: Vec<i8> = (0..n).map(|i| if i % 2 == 0 { 3 } else { -3 }).collect();
     samples(&syms, cfg)
+}
+
+/// The same audio with the discriminator's polarity the other way round: every sample negated, as an inverted
+/// baseband (or an inverted FSK deviation) delivers a transmission. The specification fixes the polarity and gives a
+/// receiver no way to read it off the sync burst (Part I §1.6), so this is what the evil twin of a transmission is.
+fn inverted(audio: &[i16]) -> Vec<i16> {
+    audio.iter().map(|x| x.saturating_neg()).collect()
 }
 
 /// Silence after the last frame: the demodulator runs a few symbols behind the audio it is given (the matched
@@ -176,6 +184,34 @@ fn m17_lsf_and_packet_come_through() {
     assert!(!packet.sms.cut());
 }
 
+/// The same transmission with the baseband inverted. Every sync burst is then another frame type's — an LSF's is
+/// heard as the stream frame's, a packet's as the BERT's (M17 spec Part I §1.6) — and the frames' own checks, the
+/// LSF's CRC and the LICH's Golay code, are what put it right. The choice is kept for the transmission, so the
+/// packet frame after the LSF, whose contents are a slice of a packet and carry no check of their own, is read the
+/// same way round and its message comes through too.
+#[test]
+fn m17_inverted_signal_decodes_the_same() {
+    let mut straight_rx = Decoder::m17();
+    let straight = run_ref(&mut straight_rx, &m17_audio()).0;
+    let mut flipped_rx = Decoder::m17();
+    let (flipped, dmr) = run_ref(&mut flipped_rx, &inverted(&m17_audio()));
+    assert!(dmr.is_empty());
+    assert_eq!(flipped.len(), straight.len(), "the same frames: {flipped:?}");
+    // The confidence is the demodulator's, and an inverted signal is inverted audio to it too: everything else
+    // matches, field for field.
+    for (a, b) in straight.iter().zip(&flipped) {
+        let (mut a, mut b) = (*a, *b);
+        a.confidence = 0;
+        b.confidence = 0;
+        assert_eq!(a, b);
+    }
+    // Both receivers read two frames (the LSF and the packet) and missed none: the inverted one did not spend a
+    // frame's worth of sync bursts finding out which way round it was.
+    let (Decoder::M17(a), Decoder::M17(b)) = (&straight_rx, &flipped_rx) else { panic!("two M17 receivers") };
+    assert_eq!(a.counts(), (2, 0));
+    assert_eq!(b.counts(), (2, 0));
+}
+
 #[test]
 fn dmr_csbk_and_short_message_come_through() {
     let (m17, dmr) = run(Decoder::dmr(), &dmr_audio());
@@ -215,8 +251,7 @@ fn dmr_csbk_and_short_message_come_through() {
 
 /// A superframe of six stream frames with no LSF before them: each frame's LICH carries 40 bits of the link set-up,
 /// and the six rebuild it, so a receiver that arrived late learns who it is listening to.
-#[test]
-fn m17_stream_superframe_rebuilds_the_lsf() {
+fn stream_superframe_audio() -> Vec<i16> {
     let cfg = TxConfig::m17(24_000);
     let mut lsf = um17::Lsf::new();
     lsf.dst = um17::address::encode("@ALL").unwrap();
@@ -235,7 +270,12 @@ fn m17_stream_superframe_rebuilds_the_lsf() {
     let mut audio = preamble(cfg, 192);
     audio.extend(samples(&bits.symbols(DibitMap::M17), cfg));
     audio.extend(silence(cfg));
-    let (m17, _) = run(Decoder::m17(), &audio);
+    audio
+}
+
+#[test]
+fn m17_stream_superframe_rebuilds_the_lsf() {
+    let (m17, _) = run(Decoder::m17(), &stream_superframe_audio());
     let frames: Vec<&M17Frame> = m17.iter().filter(|f| f.kind == M17Kind::Stream).collect();
     assert_eq!(frames.len(), um17::stream::CHUNKS as usize, "six stream frames: {m17:?}");
     for (i, f) in frames.iter().enumerate() {
@@ -249,6 +289,28 @@ fn m17_stream_superframe_rebuilds_the_lsf() {
     assert_eq!((last.src.as_str(), last.dst.as_str()), ("EA4ABC-7", "@ALL"));
     assert!(last.stream);
     assert_eq!(last.data_type, um17::lsf::DATA_TYPE_VOICE_DATA);
+}
+
+/// The same superframe through an inverted baseband, with no LSF to say which way round it is: every burst arrives
+/// as the LSF's, and the LICH's Golay code is the only check there is. It picks the reading, and the frames after the
+/// first are read in the polarity it picked.
+#[test]
+fn m17_inverted_stream_superframe_rebuilds_the_lsf() {
+    let straight = run(Decoder::m17(), &stream_superframe_audio()).0;
+    let (flipped, _) = run(Decoder::m17(), &inverted(&stream_superframe_audio()));
+    assert_eq!(flipped.len(), straight.len(), "six stream frames: {flipped:?}");
+    let stripped = |v: &[M17Frame]| {
+        v.iter()
+            .map(|f| {
+                let mut f = *f;
+                f.confidence = 0;
+                f
+            })
+            .collect::<Vec<M17Frame>>()
+    };
+    assert_eq!(stripped(&flipped), stripped(&straight));
+    let last = flipped.last().expect("a frame");
+    assert_eq!((last.kind, last.src.as_str(), last.dst.as_str()), (M17Kind::Stream, "EA4ABC-7", "@ALL"));
 }
 
 /// A noisy stream makes no findings at all — no sync, or a sync whose frame fails its own check — and never

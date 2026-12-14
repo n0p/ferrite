@@ -4,13 +4,14 @@
 //! whole is cut in 25-byte chunks, the last one padded with zeros. Every frame holds a 200-bit chunk and six bits
 //! of metadata: the EOF flag, and either the frame's counter (0 to 31, incremented per frame) or, in the last
 //! frame, the number of valid bytes in its chunk (1 to 25). The 206 bits are convolutionally coded, punctured with
-//! P3 and interleaved.
+//! P3 and interleaved, and the physical layer randomizes the 368 (M17 spec Part I §2.9.1), which
+//! [`PacketFrame::encode`] and [`PacketFrame::decode`] do.
 //!
 //! Splitting a message into frames is [`Splitter`]; putting it back together is [`Assembler`], which rejects a
 //! packet that arrives with a frame missing and checks the CRC before handing it over.
 
 use crate::bits::{Reader, Writer};
-use crate::{conv, crc, interleave, Soft, PAYLOAD_BITS, PAYLOAD_BYTES};
+use crate::{conv, crc, interleave, randomizer, Soft, PAYLOAD_BITS, PAYLOAD_BYTES};
 
 /// Bytes of chunk in a frame.
 pub const CHUNK_BYTES: usize = 25;
@@ -57,8 +58,8 @@ impl PacketFrame {
         PacketFrame { end: r.get(1) != 0, count: r.get(5) as u8, chunk }
     }
 
-    /// Code a frame into a payload: convolutional code, P3 puncturing, interleaving. Stack: 26 bytes of contents
-    /// and 53 of coded bits.
+    /// Code a frame into a payload: convolutional code, P3 puncturing, interleaving, randomizing. Stack: 26 bytes
+    /// of contents and 53 of coded bits.
     pub fn encode(&self, out: &mut [u8; PAYLOAD_BYTES]) {
         let bits = self.to_bits();
         let mut coded = [0u8; conv::Scheme::P3.coded() / 8 + 1];
@@ -66,14 +67,18 @@ impl PacketFrame {
         let mut punctured = [0u8; PAYLOAD_BYTES];
         conv::puncture(conv::Scheme::P3, &coded, conv::Scheme::P3.coded(), &mut punctured);
         interleave::interleave(&punctured, out);
+        randomizer::randomize(out);
     }
 
     /// Decode a payload from the demodulator's soft bits. `None` if the Viterbi decoder overflows.
     ///
-    /// Stack: 368 soft bits, 368 gathered ones, 420 depunctured ones and 26 bytes.
+    /// Stack: 736 soft bits (the received ones and their derandomized copy), 368 gathered ones, 420 depunctured
+    /// ones and 26 bytes.
     pub fn decode(soft: &[Soft; PAYLOAD_BITS]) -> Option<Self> {
+        let mut received = *soft;
+        randomizer::derandomize_soft(&mut received);
         let mut gathered = [0; PAYLOAD_BITS];
-        interleave::deinterleave(soft, &mut gathered);
+        interleave::deinterleave(&received, &mut gathered);
         let mut soft_coded = [0; conv::Scheme::P3.coded()];
         conv::depuncture(conv::Scheme::P3, &gathered, conv::Scheme::P3.coded(), &mut soft_coded);
         let mut bits = [0u8; BYTES];

@@ -6,10 +6,11 @@
 //! reserved bits, and it is protected by Golay(24,12), which is what makes it readable on its own. The stream
 //! contents are a 16-bit frame number, whose most significant bit marks the end of the stream, and 128 bits of
 //! payload; they are convolutionally coded and punctured with P2. The LICH's 96 coded bits come first, then the
-//! stream's 272, and the 368 together are interleaved.
+//! stream's 272, the 368 together are interleaved, and the physical layer randomizes them (M17 spec Part I §2.8.1),
+//! which [`StreamFrame::encode`] and [`StreamFrame::decode`] do, so a payload here is what a modem sends.
 
 use crate::bits::{Reader, Writer};
-use crate::{conv, golay, interleave, lsf, Soft, PAYLOAD_BITS, PAYLOAD_BYTES};
+use crate::{conv, golay, interleave, lsf, randomizer, Soft, PAYLOAD_BITS, PAYLOAD_BYTES};
 
 /// Bits of LSF in one LICH.
 pub const CHUNK_BITS: usize = 40;
@@ -50,7 +51,8 @@ impl Lich {
         Some(Lich { count, chunk })
     }
 
-    /// The 96 bits of the four codewords, ready for the frame.
+    /// The 96 bits of the four codewords, ready for the frame (they go in front of the stream contents, and the
+    /// randomizer comes after the interleaver, over all 368).
     pub fn encode(&self) -> [u8; LICH_CODED_BYTES] {
         let mut bits = [0u8; LICH_BYTES];
         crate::bits::copy(&mut bits, 0, &self.chunk, 0, CHUNK_BITS);
@@ -102,8 +104,8 @@ impl StreamFrame {
         StreamFrame { number: number & 0x7FFF, end: number & Self::EOS != 0, payload }
     }
 
-    /// Code a frame into a payload: LICH, stream contents, convolutional code, P2 puncturing, interleaving.
-    /// Stack: 18 bytes of contents, 37 of coded bits and 34 of punctured ones.
+    /// Code a frame into a payload: LICH, stream contents, convolutional code, P2 puncturing, interleaving,
+    /// randomizing. Stack: 18 bytes of contents, 37 of coded bits and 34 of punctured ones.
     pub fn encode(&self, lich: &Lich, out: &mut [u8; PAYLOAD_BYTES]) {
         let bits = self.to_bits();
         let mut coded = [0u8; conv::Scheme::P2.coded() / 8 + 1];
@@ -114,15 +116,19 @@ impl StreamFrame {
         crate::bits::copy(&mut payload, 0, &lich.encode(), 0, LICH_CODED_BYTES * 8);
         crate::bits::copy(&mut payload, LICH_CODED_BYTES * 8, &punctured, 0, PAYLOAD_BITS - LICH_CODED_BYTES * 8);
         interleave::interleave(&payload, out);
+        randomizer::randomize(out);
     }
 
     /// Decode a payload from the demodulator's soft bits. `None` if the LICH cannot be corrected or the Viterbi
     /// decoder overflows. The frame number says how many frames were missed, so a receiver can carry on.
     ///
-    /// Stack: 368 soft bits, 368 gathered ones, 296 depunctured ones and 18 bytes.
+    /// Stack: 736 soft bits (the received ones and their derandomized copy), 368 gathered ones, 296 depunctured
+    /// ones and 18 bytes.
     pub fn decode(soft: &[Soft; PAYLOAD_BITS]) -> Option<(Self, Lich)> {
+        let mut received = *soft;
+        randomizer::derandomize_soft(&mut received);
         let mut gathered = [0; PAYLOAD_BITS];
-        interleave::deinterleave(soft, &mut gathered);
+        interleave::deinterleave(&received, &mut gathered);
         // The LICH is a Golay code: hard decisions only, from the sign of the soft bits.
         let mut lich_bits = [0u8; LICH_CODED_BYTES];
         for i in 0..LICH_CODED_BYTES * 8 {

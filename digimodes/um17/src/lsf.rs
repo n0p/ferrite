@@ -3,10 +3,11 @@
 //!
 //! The link set-up data is DST and SRC (48 bits each, see [`crate::address`]), a 16-bit TYPE field and 14 bytes of
 //! META. The frame adds a 16-bit CRC over those 28 bytes, so 30 bytes and 240 bits, which are convolutionally
-//! coded, punctured with P1 and interleaved into the 368-bit payload.
+//! coded, punctured with P1 and interleaved into the 368-bit payload, and then randomized like every other frame's
+//! (M17 spec Part I §2.7).
 
 use crate::bits::{Reader, Writer};
-use crate::{conv, crc, interleave, Address, Soft, PAYLOAD_BITS, PAYLOAD_BYTES};
+use crate::{conv, crc, interleave, randomizer, Address, Soft, PAYLOAD_BITS, PAYLOAD_BYTES};
 
 /// Bytes of link set-up data: DST, SRC, TYPE and META.
 pub const DATA_BYTES: usize = 28;
@@ -181,8 +182,9 @@ impl Lsf {
         crc::crc(&self.to_bytes()[..DATA_BYTES])
     }
 
-    /// Code the frame into a payload: 240 bits with four flush bits, convolutionally coded, punctured with P1 and
-    /// interleaved. Stack: 61 bytes of coded bits and 46 of punctured ones.
+    /// Code the frame into a payload: 240 bits with four flush bits, convolutionally coded, punctured with P1,
+    /// interleaved, and randomized as the physical layer sends it. Stack: 61 bytes of coded bits and 46 of
+    /// punctured ones.
     pub fn encode(&self, out: &mut [u8; PAYLOAD_BYTES]) {
         let bytes = self.to_bytes();
         let mut coded = [0u8; conv::Scheme::P1.coded().div_ceil(8)];
@@ -190,15 +192,18 @@ impl Lsf {
         let mut punctured = [0u8; PAYLOAD_BYTES];
         conv::puncture(conv::Scheme::P1, &coded, conv::Scheme::P1.coded(), &mut punctured);
         interleave::interleave(&punctured, out);
+        randomizer::randomize(out);
     }
 
-    /// Decode a payload from the soft bits the demodulator gives, undoing interleaving, puncturing and the
-    /// convolutional code. `None` if the Viterbi decoder overflows or the CRC does not check.
+    /// Decode a payload from the soft bits the demodulator gives, undoing the randomizer, interleaving, puncturing
+    /// and the convolutional code. `None` if the Viterbi decoder overflows or the CRC does not check.
     ///
-    /// Stack: 368 soft bits, 488 depunctured ones and 30 bytes.
+    /// Stack: 736 soft bits (the received ones and their derandomized copy), 488 depunctured ones and 30 bytes.
     pub fn decode(soft: &[Soft; PAYLOAD_BITS]) -> Option<Self> {
+        let mut received = *soft;
+        randomizer::derandomize_soft(&mut received);
         let mut gathered = [0; PAYLOAD_BITS];
-        interleave::deinterleave(soft, &mut gathered);
+        interleave::deinterleave(&received, &mut gathered);
         let mut soft_coded = [0; conv::Scheme::P1.coded()];
         conv::depuncture(conv::Scheme::P1, &gathered, conv::Scheme::P1.coded(), &mut soft_coded);
         let mut bits = [0u8; BYTES];

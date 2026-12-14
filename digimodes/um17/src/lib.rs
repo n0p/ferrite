@@ -14,6 +14,7 @@
 //! - [`conv`]: the rate 1/2, K=5 convolutional code, its three puncturing schemes and a soft-decision Viterbi
 //!   decoder.
 //! - [`interleave`]: the 368-bit quadratic permutation polynomial interleaver that sits between coder and frame.
+//! - [`randomizer`]: the fixed 368-bit sequence every payload bit is XORed with last, in the physical layer.
 //! - [`sync`]: the four 16-bit sync bursts that start a frame.
 //! - [`lsf`]: the link set-up frame: DST, SRC, TYPE, 14 bytes of META and a CRC.
 //! - [`stream`]: stream frames: the LICH, the frame number (whose top bit is the end of the stream) and 128 bits.
@@ -25,10 +26,14 @@
 //! sends them in. Soft bits ([`Soft`]) are `i8`: positive for a one, negative for a zero, zero for an erasure (a
 //! punctured position), and the magnitude is the confidence.
 //!
-//! Not here: the randomizer and the 4FSK symbols, which belong to the modem ([`sync`] has only the sync words);
-//! BERT frames, whose sync word is here but whose contents are a test pattern; and the GNSS and extended-callsign
-//! layouts of the META field, of which [`lsf::Meta`] has only the tags. Encryption is not implemented either: the
-//! TYPE field names it, the payload is left as it arrives.
+//! The payload a modem hands over is the randomized one: the physical layer XORs every one of its 368 bits with
+//! [`randomizer::SEQUENCE`] after interleaving, so the frame types randomize in `encode` and derandomize in
+//! `decode`, and a caller that builds or decodes a payload through them never sees the raw Type 4 bits.
+//!
+//! Not here: the 4FSK symbols, which belong to the modem ([`sync`] has only the sync words); BERT frames, whose
+//! sync word is here but whose contents are a test pattern; and the GNSS and extended-callsign layouts of the META
+//! field, of which [`lsf::Meta`] has only the tags. Encryption is not implemented either: the TYPE field names it,
+//! the payload is left as it arrives.
 
 #![no_std]
 #![allow(clippy::needless_range_loop)] // indexed loops read better over bit positions
@@ -41,6 +46,7 @@ pub mod golay;
 pub mod interleave;
 pub mod lsf;
 pub mod packet;
+pub mod randomizer;
 pub mod sms;
 pub mod stream;
 pub mod sync;
@@ -49,6 +55,7 @@ pub use address::{Address, Kind};
 pub use conv::{Scheme, Viterbi};
 pub use lsf::{Lsf, Meta, Type};
 pub use packet::PacketFrame;
+pub use randomizer::Randomizer;
 pub use sms::Sms;
 pub use stream::{Lich, StreamFrame};
 pub use sync::Sync;

@@ -53,6 +53,29 @@ fn sync_bursts() {
 }
 
 #[test]
+fn an_inverted_baseband_turns_one_sync_burst_into_another() {
+    use um17::sync::{self, Sync};
+    // Inverting the baseband turns the first bit of each of the eight symbols round, which is XORing the burst with
+    // 0xAAAA (M17 spec Part I §1.6, Tolerances and Polarity) — and that turns the LSF's burst into the stream's and
+    // the packet's into the BERT's. This is why the specification says a receiver cannot read the polarity off the
+    // burst: both readings are one of the four words.
+    assert_eq!(Sync::Lsf.inverted_word(), sync::STREAM);
+    assert_eq!(Sync::Stream.inverted_word(), sync::LSF);
+    assert_eq!(Sync::Packet.inverted_word(), sync::BERT);
+    assert_eq!(Sync::Bert.inverted_word(), sync::PACKET);
+    assert_eq!((Sync::Lsf.inverted(), Sync::Stream.inverted()), (Sync::Stream, Sync::Lsf));
+    assert_eq!((Sync::Packet.inverted(), Sync::Bert.inverted()), (Sync::Bert, Sync::Packet));
+    for s in [Sync::Lsf, Sync::Bert, Sync::Stream, Sync::Packet] {
+        assert_eq!(s.inverted_word(), s.word() ^ sync::INVERT);
+        assert_eq!(s.inverted().inverted(), s);
+        assert_eq!(Sync::of(s.inverted_word()), Some(s.inverted()));
+        assert_eq!(Sync::of(s.word()), Some(s));
+        // and the burst as bytes is the word, most significant bit first, either way round
+        assert_eq!(u16::from_be_bytes(s.inverted().to_bytes()), s.inverted_word());
+    }
+}
+
+#[test]
 fn type_field_bits() {
     // Bit 0 is the mode, 1..2 the data type, 3..4 the encryption type, 5..6 its subtype (the META type), 7..10 the
     // channel access number, 11 the signature flag (M17 spec, LSF TYPE).

@@ -313,14 +313,19 @@ fn soft_bits(s: &u4fsk::Symbol) -> (i8, i8) {
 /// M17's receiver (M17-1): the 4FSK demodulator at [`RATE_HZ`] (α 0.5) and M17's frame layer on its soft bits.
 ///
 /// The chain: the sync burst (16 bits, matched exactly — the four words' patterns are two bits apart at the
-/// closest, as the specification has a receiver read them), then 368 payload bits, which the interleaver, the
-/// puncturing and the convolutional code undo before the LSF's CRC or the LICH's Golay say whether the frame is
-/// real.
+/// closest, as the specification has a receiver read them), then 368 payload bits, from which the randomizer, the
+/// interleaver, the puncturing and the convolutional code are undone before the LSF's CRC or the LICH's Golay say
+/// whether the frame is real.
 ///
-/// What the air still needs and this does not have: the randomiser (stream and packet payloads, which would have to
-/// be undone before the codes see them), the preamble the demodulator locks on (the tests give it 192 symbols, the
-/// air's 16 are the bench's to check), and polarity as an operator setting — an inverted discriminator turns an
-/// LSF's sync burst into a stream frame's, which only the Golay check can refuse.
+/// Polarity: the specification fixes it (+1 and +3 are positive deviations) and says plainly that a receiver cannot
+/// read it off the sync burst — an inverted baseband turns the first bit of every symbol round, which makes an LSF's
+/// burst the stream frame's and a packet's the BERT's (Part I §1.6). So a burst is read both ways round, and the
+/// frame's own check, the LSF's CRC or the LICH's Golay code, picks the reading; the choice is kept for the rest of
+/// the transmission rather than made again for every frame. A packet frame and a BERT frame carry no check of their
+/// own, so they are read only in the polarity the last checked frame proved (the specification's, until one does).
+///
+/// What the air still needs and this does not have: a BERT frame's contents (only its sync burst is read), and the
+/// preamble, which is the demodulator's to lock on — the specification's 40 ms of alternating outer symbols (§1.4.1).
 ///
 /// RAM: the packet assembler's 825 bytes and the frame buffers, about 1.3 KB, with the modem's 400.
 pub struct M17Rx {
@@ -334,8 +339,11 @@ struct M17Layer {
     /// The frame's payload as it arrives, soft bits for um17's decoders.
     soft: [um17::Soft; um17::PAYLOAD_BITS],
     at: u16,
-    /// What the sync burst announced, while its 368 bits arrive.
+    /// What the sync burst announced (in the polarity the specification fixes), while its 368 bits arrive.
     sync: Option<um17::Sync>,
+    /// The polarity the last frame that could prove one arrived in: `true` when the baseband is inverted. Kept for
+    /// the transmission, so a sync burst is not re-read both ways for every frame.
+    inverted: Option<bool>,
     /// The payload's Σ|soft|: its confidence when the frame lands.
     sure: u32,
     /// The last link set-up frame heard.
@@ -362,6 +370,7 @@ impl M17Rx {
                 soft: [0; um17::PAYLOAD_BITS],
                 at: 0,
                 sync: None,
+                inverted: None,
                 sure: 0,
                 lsf: um17::Lsf::new(),
                 have_lsf: false,
@@ -484,6 +493,22 @@ impl DmrRx {
     }
 }
 
+/// How much a frame type's own contents can prove about the polarity of a sync burst: the LSF's 16-bit CRC can, the
+/// LICH's Golay code can less certainly, and a packet frame's and a BERT frame's contents cannot at all (their
+/// checks come at the end of a packet, or never).
+const fn strength(kind: um17::Sync) -> u8 {
+    match kind {
+        um17::Sync::Lsf => 2,
+        um17::Sync::Stream => 1,
+        um17::Sync::Packet | um17::Sync::Bert => 0,
+    }
+}
+
+/// Whether a frame type carries a check of its own that can tell the two polarities of a sync burst apart.
+const fn checked(kind: um17::Sync) -> bool {
+    strength(kind) > 0
+}
+
 impl M17Layer {
     fn symbol(&mut self, s: u4fsk::Symbol, found: &mut impl FnMut(Found)) {
         let (first, second) = soft_bits(&s);
@@ -514,59 +539,114 @@ impl M17Layer {
         }
     }
 
-    /// A frame's 368 bits are in: decode it by what its sync burst said it is, and hand it over when its own
-    /// check (a CRC, a Golay code) says it is real.
+    /// A frame's 368 bits are in: read it in the polarity the last frame that could prove one arrived in — else in
+    /// the one the specification fixes — and hand it over when its own check (a CRC, a Golay code) says it is real.
+    ///
+    /// One sync burst has two readings (Part I §1.6): `heard` in the fixed polarity, or the frame type an inverted
+    /// baseband would leave in its place. A reading that fails its check is not handed over, so the two are tried in
+    /// turn and the one that passes is the frame; only kinds whose contents are checked can be told apart that way.
     #[inline(never)]
-    fn frame(&mut self, kind: um17::Sync, found: &mut impl FnMut(Found)) {
+    fn frame(&mut self, heard: um17::Sync, found: &mut impl FnMut(Found)) {
+        let other = heard.inverted();
+        // Which reading to try first. The polarity the last checked frame proved, when there is one; while there is
+        // none, the reading whose contents can prove one best (an LSF's CRC before a stream frame's LICH before a
+        // packet's or a BERT frame's nothing at all), and among equals the polarity the specification fixes.
+        let (first, second) = match self.inverted {
+            Some(true) => ((other, true), (heard, false)),
+            Some(false) => ((heard, false), (other, true)),
+            None if strength(other) > strength(heard) => ((other, true), (heard, false)),
+            None => ((heard, false), (other, true)),
+        };
+        if self.read(first.0, first.1, found) {
+            if checked(first.0) {
+                self.inverted = Some(first.1);
+            }
+            return;
+        }
+        // The other reading, and it is the polarity that was wrong: a new transmission, or one that started before
+        // this receiver was listening. A packet frame and a BERT frame are never re-read (see `checked`).
+        if checked(second.0) && self.read(second.0, second.1, found) {
+            self.inverted = Some(second.1);
+            return;
+        }
+        self.missed += 1;
+    }
+
+    /// One reading of a frame: its contents decoded as `kind` with the baseband inverted or not, and handed over if
+    /// they pass their own check. `false` when the check refuses them, with nothing handed over.
+    #[inline(never)]
+    fn read(&mut self, kind: um17::Sync, inverted: bool, found: &mut impl FnMut(Found)) -> bool {
+        if inverted {
+            self.flip();
+        }
         let mut f = self.known();
         f.kind = M17Kind::of(kind);
         f.confidence = (self.sure / um17::PAYLOAD_BITS as u32).min(255) as u8;
-        match kind {
-            um17::Sync::Lsf => {
-                let Some(l) = um17::Lsf::decode(&self.soft) else {
-                    self.missed += 1;
-                    return;
-                };
-                self.take_lsf(l, &mut f);
-                self.frames += 1;
-                found(Found::M17(&f));
-            }
-            um17::Sync::Stream => {
-                let Some((s, lich)) = um17::StreamFrame::decode(&self.soft) else {
-                    self.missed += 1;
-                    return;
-                };
-                f.number = s.number;
-                f.end = s.end;
-                f.lich = lich.count;
-                self.chunk(&lich, &mut f);
-                self.frames += 1;
-                found(Found::M17(&f));
-            }
-            um17::Sync::Packet => {
-                let Some(p) = um17::packet::PacketFrame::decode(&self.soft) else {
-                    self.missed += 1;
-                    return;
-                };
-                match self.packet.push(&p) {
-                    // A middle frame of a packet: nothing to hand over yet.
-                    None => {}
-                    Some(Ok(_)) => {
-                        if let Some(t) = um17::sms::text(self.packet.data()) {
-                            f.sms = SmsText::of(t.as_bytes());
-                        }
-                        self.frames += 1;
-                        found(Found::M17(&f));
-                    }
-                    // A frame lost, or the packet's CRC failed: it is dropped, never handed over wrong.
-                    Some(Err(_)) => self.missed += 1,
+        let read = match kind {
+            um17::Sync::Lsf => match um17::Lsf::decode(&self.soft) {
+                Some(l) => {
+                    self.take_lsf(l, &mut f);
+                    self.frames += 1;
+                    found(Found::M17(&f));
+                    true
                 }
-            }
+                None => false,
+            },
+            um17::Sync::Stream => match um17::StreamFrame::decode(&self.soft) {
+                // The LICH counter runs 0 to 5 and no further (M17 spec Part I §2.8.1): anything else is a Golay
+                // codeword that a wrong-polarity reading put together by chance, not a frame.
+                Some((s, lich)) if (lich.count as usize) < um17::stream::CHUNKS as usize => {
+                    f.number = s.number;
+                    f.end = s.end;
+                    f.lich = lich.count;
+                    self.chunk(&lich, &mut f);
+                    self.frames += 1;
+                    found(Found::M17(&f));
+                    true
+                }
+                _ => false,
+            },
+            // No per-frame check: `decode` always gives something back. The packet's CRC, once its last frame is
+            // in, is what refuses a packet read the wrong way round (it is dropped, never handed over wrong), and
+            // a frame in the middle of one is taken in the polarity the last checked frame proved.
+            um17::Sync::Packet => match um17::packet::PacketFrame::decode(&self.soft) {
+                Some(p) => {
+                    match self.packet.push(&p) {
+                        // A middle frame of a packet: nothing to hand over yet.
+                        None => {}
+                        Some(Ok(_)) => {
+                            if let Some(t) = um17::sms::text(self.packet.data()) {
+                                f.sms = SmsText::of(t.as_bytes());
+                            }
+                            self.frames += 1;
+                            found(Found::M17(&f));
+                        }
+                        // A frame lost, or the packet's CRC failed: it is dropped, never handed over wrong.
+                        Some(Err(_)) => self.missed += 1,
+                    }
+                    true
+                }
+                None => false,
+            },
             // A bit error rate test: its sync is all this receiver reads of it.
             um17::Sync::Bert => {
                 self.frames += 1;
                 found(Found::M17(&f));
+                true
             }
+        };
+        if inverted {
+            self.flip();
+        }
+        read
+    }
+
+    /// The payload's polarity the other way round, in place: an inverted baseband turns the first bit of every
+    /// symbol round, which is every even bit of a payload that starts on a symbol boundary (the sync burst is a
+    /// whole number of symbols). The confidence of each bit stays where it was.
+    fn flip(&mut self) {
+        for s in self.soft.iter_mut().step_by(2) {
+            *s = um17::randomizer::flip(*s);
         }
     }
 
@@ -604,6 +684,10 @@ impl M17Layer {
     /// One chunk of the LSF out of a stream frame's LICH: the six of a superframe rebuild it, so a receiver that
     /// arrived late learns what it is listening to.
     fn chunk(&mut self, lich: &um17::Lich, f: &mut M17Frame) {
+        // The counter is three bits and the LSF six chunks: a seventh would write past the end of the buffer.
+        if lich.count >= um17::stream::CHUNKS {
+            return;
+        }
         let at = lich.count as usize * um17::stream::CHUNK_BITS;
         um17::bits::copy(&mut self.chunks, at, &lich.chunk, 0, um17::stream::CHUNK_BITS);
         self.seen |= 1 << lich.count;
