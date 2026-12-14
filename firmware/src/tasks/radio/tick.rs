@@ -513,6 +513,9 @@ impl Radio {
             si_on: self.si.mode().is_some(),
         };
         let ferrite_core::audioout::Out { audio_chip, decode_chip } = ferrite_core::audioout::home(&home);
+        // M17-1, DMR-1: a 4FSK decoder has the slot: the chip feeding ADC1 takes the BK4829's data route (9) and
+        // its data registers, the others the voice route as before.
+        let data_rx = crate::tasks::dsp::DATA_RX.load(core::sync::atomic::Ordering::Relaxed);
         for n in 0..2u8 {
             if self.tuned[n as usize].is_some() {
                 // TERM-42.1: a bench `bk rxaf` route (its top nibble) in place of the normal one
@@ -523,7 +526,10 @@ impl Radio {
                 };
                 #[cfg(not(feature = "bench"))]
                 let normal = AfOut::Normal;
-                self.chip(n).af_out(if Some(n) == decode_chip { normal } else { AfOut::Mute });
+                let heard = Some(n) == decode_chip;
+                let route = if heard && data_rx { AfOut::Raw(super::tune::DATA_AF_ROUTE) } else { normal };
+                self.chip(n).af_out(if heard { route } else { AfOut::Mute });
+                self.data_af(n, heard && data_rx);
             }
         }
         self.bcast_audio(now, audio_chip.is_some());

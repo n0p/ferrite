@@ -184,6 +184,11 @@ pub enum Bandwidth {
     Narrow,
 }
 
+/// REG_43 for a 4FSK data channel at 25 kHz: 0x5A20, the word the M17/DMR receive path was measured with through
+/// the BK4829's data route (REG_47's field 9): 0 dB to 3.15 kHz and -1.1 dB at 4 kHz, where a 9600 bit/s stream's
+/// shaping reaches. [`Bandwidth::Wide`]'s stock word (0x3028, the voice channel's) cuts below that.
+pub const DATA_25K: u16 = 0x5A20;
+
 /// What the AF output carries (REG_47 bits 11:8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfOut {

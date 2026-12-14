@@ -333,13 +333,18 @@ pub fn meter_report() -> ferrite_core::rxmeter::Report {
 }
 
 /// Decision 316: the decimator for the listening mode: the data path (flat to 8 kHz) under the bench's raw stream
-/// (LINK-13.9), the decoders' own otherwise. The decoders take the same samples.
-fn decim(listen: u8) -> Decim {
+/// (LINK-13.9) and the two 4FSK decoders (M17-1, DMR-1: a 9600 bit/s stream's shaping reaches 4 kHz, where the
+/// voice path's 3.1 kHz wall would take the outer symbols' edges), the decoders' own otherwise. The decoders take
+/// the same samples.
+fn decim(listen: u8, kind: DecoderKind) -> Decim {
     #[cfg(feature = "bench")]
     if ferrite_core::rawaudio::rate(listen).is_some() {
         return Decim::wide();
     }
     let _ = listen;
+    if kind.data() {
+        return Decim::wide();
+    }
     Decim::new()
 }
 
@@ -354,6 +359,16 @@ pub static FX25_FAILED: AtomicU32 = AtomicU32::new(0);
 /// PWR-26.9.1: the last and the longest time from the APRS slot's squelch opening to the capture running, ms.
 pub static CAPTURE_MS: AtomicU32 = AtomicU32::new(0);
 pub static CAPTURE_MAX_MS: AtomicU32 = AtomicU32::new(0);
+/// M17-1, DMR-1: whether a 4FSK decoder has the slot. The Radio task reads it in its receive tick: the chip that
+/// feeds ADC1 then takes the BK4829's data route instead of the voice one, and its REG_2B/REG_43 the data set-up
+/// (`Radio::data_af`). Set by this task, the slot's owner (DEC-18).
+pub static DATA_RX: AtomicBool = AtomicBool::new(false);
+/// The 4FSK decoders' findings since power-on: frames and bursts, and the text messages among them. The M17 and
+/// DMR screens that will show them (their callsigns, colour codes, talkgroups and messages) are out of scope here;
+/// these count what reached the slot so the bench's readback can say the chain runs.
+pub static M17_FRAMES: AtomicU32 = AtomicU32::new(0);
+pub static DMR_FRAMES: AtomicU32 = AtomicU32::new(0);
+pub static MESSAGES: AtomicU32 = AtomicU32::new(0);
 /// APRS-56.4: the receive path's later stages, counted since power-on: the AFSK capture starting on the APRS
 /// squelch, and the demodulator hearing 1200-baud data (each start of its carrier detect). With the squelch's
 /// opens (SQL-19.4), a packet lost shows where: no open, no capture, nothing heard, or heard but not framed.
@@ -389,6 +404,8 @@ fn feed(slot: &mut Decoder, x: &[i16], level: u16, heard: &mut bool, since_cap: 
         Found::Call(_) => {} // DSC: roadmap 6c
         Found::SstvStart(_) | Found::SstvLine(..) | Found::SstvEnd(_) => sstv_found(f),
         Found::Acars(b) => acars_found(b),
+        Found::M17(m) => m17_found(m),
+        Found::Dmr(d) => dmr_found(d),
     });
     let at = since_cap.map(|s| s * 1_000 / ferrite_core::decoders::RATE_HZ);
     if let Some(s) = since_cap {
@@ -440,6 +457,25 @@ fn acars_found(b: &[u8]) {
     fr.b[..fr.len as usize].copy_from_slice(&b[..fr.len as usize]);
     if ACARS_RX.try_send(fr).is_err() {
         DROPPED.fetch_add(1, Relaxed);
+    }
+}
+
+/// M17-1: a frame heard, counted (with the messages among them) for the readback. The mode's screen, which will
+/// show its callsigns, its frame number and its text, is out of scope here.
+#[inline(never)]
+fn m17_found(f: &ferrite_core::decoders::M17Frame) {
+    M17_FRAMES.fetch_add(1, Relaxed);
+    if !f.sms.is_empty() {
+        MESSAGES.fetch_add(1, Relaxed);
+    }
+}
+
+/// DMR-1: a burst heard, counted the same way.
+#[inline(never)]
+fn dmr_found(f: &ferrite_core::decoders::DmrFrame) {
+    DMR_FRAMES.fetch_add(1, Relaxed);
+    if matches!(f.data, ferrite_core::decoders::DmrData::Sms { text, .. } if !text.is_empty()) {
+        MESSAGES.fetch_add(1, Relaxed);
     }
 }
 
@@ -522,7 +558,7 @@ pub async fn task() {
                     DspCmd::Audio(mode) => {
                         if mode != listen {
                             stream.set(mode);
-                            dec = decim(mode); // the raw stream takes the data path (decision 316)
+                            dec = decim(mode, running); // the raw stream takes the data path (decision 316)
                         }
                         listen = mode;
                     }
@@ -558,12 +594,15 @@ pub async fn task() {
                     running = kind;
                     slot.set(Claim::None, kind);
                 }
+                // M17-1, DMR-1: a 4FSK decoder has the slot, so the Radio task's receive tick opens the data route
+                // on the chip feeding ADC1 (`Radio::data_af`), and the next capture takes the wide decimator.
+                DATA_RX.store(claim == Claim::None && running.data(), Relaxed);
                 // PWR-26.9: AFSK only while the APRS slot's squelch is open, and its tail; the pager decoder always
                 let want = claim != Claim::None || kind != DecoderKind::Off && (kind != DecoderKind::Afsk || sq || tail != 0) || listen != 0 || meter_on;
                 if want && !capturing {
                     clock::for_audio().await; // PWR-26.4: the speed first, never under a running capture
                     adc::init();
-                    dec = decim(listen);
+                    dec = decim(listen, running);
                     audio::capture_start();
                     if running == DecoderKind::Afsk {
                         CAPTURES.fetch_add(1, Relaxed);
@@ -610,7 +649,7 @@ pub async fn task() {
                 if halves.is_multiple_of(RECHECK_HALVES) && clock::is_low() && clock::AUDIO_RAISES.load(Relaxed) {
                     audio::capture_stop();
                     clock::for_audio().await;
-                    dec = decim(listen);
+                    dec = decim(listen, running);
                     audio::capture_start();
                     continue;
                 }
@@ -686,7 +725,7 @@ pub async fn task() {
                 play_test(g, eq).await;
                 if capturing {
                     clock::for_audio().await;
-                    dec = decim(listen);
+                    dec = decim(listen, running);
                     audio::capture_start();
                 }
             }
@@ -699,7 +738,7 @@ pub async fn task() {
                 if capturing {
                     clock::for_audio().await;
                     adc::init();
-                    dec = decim(listen);
+                    dec = decim(listen, running);
                     audio::capture_start();
                 }
                 SSTV_DONE.signal(whole);
@@ -721,7 +760,7 @@ pub async fn task() {
                     if !capturing {
                         adc::init();
                     }
-                    dec = decim(listen);
+                    dec = decim(listen, running);
                     audio::capture_start();
                 }
                 capturing = want;

@@ -10,6 +10,15 @@ const SCAN_WAKE_OFF: bool = true;
 /// everywhere. The supplies go off once the broadcast stops ([`Radio::ldo_release`]).
 const BCAST_LDO_ON: bool = true;
 
+/// M17-1, DMR-1: the BK4829's AF route for the 4FSK data decoders: REG_47's field 9, the route the audio study
+/// measured for them (0 dB to 3.15 kHz and -1.1 dB at 4 kHz, with [`bk4829::DATA_25K`] in REG_43). Route 4 and the
+/// baseband's 8 kHz offset are the bench's to compare: only route 9 has a measurement behind it.
+pub(super) const DATA_AF_ROUTE: u8 = 9;
+
+/// REG_2B for that route: the receive 300 Hz high-pass (bit 10), the 3 kHz low-pass (bit 9) and de-emphasis
+/// (bit 8) all off (1 = off in the register table).
+const DATA_AF_OFF: u16 = 0x0700;
+
 impl Radio {
     /// Chip `n`, every register write through its shadow (PWR-26.16).
     pub(super) fn chip(&mut self, n: u8) -> Bk4829<super::shadow::Shadowed<'_, bk4829::wire::Chip<'_, Out, Io, BusyDelay, Out>>> {
@@ -166,6 +175,32 @@ impl Radio {
         if (s as usize) < SLOTS && !matches!(self.live.mode, ModeLive::Xb(_)) { self.rx_af_off } else { 0 }
     }
 
+    /// M17-1, DMR-1: the data route's registers on chip `n`, for the chip whose audio the decoder slot takes
+    /// ([`crate::tasks::dsp::DATA_RX`]): REG_2B with the three receive filters off and REG_43 at the measured
+    /// 25 kHz data word ([`bk4829::DATA_25K`]). The route itself (REG_47) is the receive tick's, with the rest of
+    /// the audio decision ([`super::tick`]).
+    ///
+    /// Route 4 and the baseband's 8 kHz offset — the other way to get 9600 bit/s past the voice path — are the
+    /// bench's to compare; only route 9 (`AfOut::Raw(9)`) has a measurement behind it, and the decimator's wide
+    /// path (`Decim::wide`, the DSP task's) was checked against it. REG_28's noise gate and REG_73's AFC are
+    /// APRS-55's set-up for the AFSK slot: whether the 4FSK modes want them too is a bench measurement.
+    ///
+    /// `on` false puts back what the chip's receive set-up has ([`RxSetup`]'s REG_2B, its channel bandwidth).
+    pub(super) fn data_af(&mut self, n: u8, on: bool) {
+        if self.data_af[n as usize] == Some(on) {
+            return;
+        }
+        self.data_af[n as usize] = Some(on);
+        if on {
+            self.chip(n).write(bk4829::reg::AF_FILTERS, DATA_AF_OFF);
+            self.chip(n).write(bk4829::reg::RF_FILTER, bk4829::DATA_25K);
+        } else if let Some(s) = self.rx_set[n as usize].filter(|s| !s.am) {
+            let af = radio_chip::rx_af(&s).unwrap_or(0);
+            self.chip(n).write(bk4829::reg::AF_FILTERS, af);
+            self.chip(n).bandwidth(if s.narrow { bk4829::Bandwidth::Narrow } else { bk4829::Bandwidth::Wide });
+        }
+    }
+
     /// [`Radio::tune_chip`] after the settle wait: REG_37's supplies off for a chip going to sleep; for one tuned,
     /// the receive set-up and receive on, then its squelch thresholds.
     #[inline(never)]
@@ -215,6 +250,9 @@ impl Radio {
             radio_chip::rx_data(&mut self.chip(n), data);
             self.data_rx[n as usize] = Some(data);
         }
+        // M17-1, DMR-1: the tune just wrote REG_2B and REG_43 from the slot's set-up, so what the data decoders'
+        // route had there is stale: the next receive tick writes it again ([`Radio::data_af`]).
+        self.data_af[n as usize] = None;
         // TERM-42: the bench's receive AF filter override over the FM tune's REG_2B (APRS-55's bits too: it wins).
         #[cfg(feature = "bench")]
         if let Some(bits) = self.rxaf.filter(|_| !slot.am) {

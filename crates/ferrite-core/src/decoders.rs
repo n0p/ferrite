@@ -2,6 +2,11 @@
 //! enum and every decoder shares its memory: the slot is as large as the largest. FT8/FT4 (uft48) and WSPR
 //! (uwspr), about 12.75 KB each, join when their audio path is in (milestone 6); the budget below already holds
 //! them.
+//!
+//! The two 4FSK modes share one modem ([`u4fsk`]) at [`RATE_HZ`] and differ only in their frame layer: [`M17Rx`]
+//! puts [`um17`]'s link set-up, stream and packet frames on the demodulator's soft bits, and [`DmrRx`] puts
+//! [`udmr`]'s bursts, CSBKs and short messages on them. Neither transmits: a mode's transmission is a milestone of
+//! its own.
 
 use udsc::Receiver as Dsc;
 use uafsk::Demodulator as Afsk;
@@ -23,6 +28,10 @@ pub enum Decoder {
     Sstv(usstv::Decoder),
     /// ACARS (ACARS-11), while the ACARS screen is open and the radio tuned for it.
     Acars(crate::acarsrx::Demod),
+    /// M17 (M17-1): its frames and the 4FSK modem under them.
+    M17(M17Rx),
+    /// DMR Tier II (DMR-1): its bursts and the 4FSK modem under them.
+    Dmr(DmrRx),
 }
 
 /// A screen that takes the slot while it's open, the other decoders waiting (SSTV-1, ACARS-11).
@@ -48,6 +57,743 @@ pub enum Found<'a> {
     SstvEnd(bool),
     /// ACARS-11: a frame's bytes after SOH, up to its CRC.
     Acars(&'a [u8]),
+    /// M17-1: a frame of M17's (its link set-up, or a stream, packet or BERT frame).
+    M17(&'a M17Frame),
+    /// DMR-1: one burst of a DMR slot (a CSBK, a short message, or a voice burst announcing a call).
+    Dmr(&'a DmrFrame),
+}
+
+// ---- M17 and DMR: the 4FSK modes -----------------------------------------------------------------------------
+//
+// One modem, two frame layers. The demodulator (u4fsk) hands symbols as soft values in Q8 symbol steps with a
+// confidence each; both layers want soft bits (sign = the bit, magnitude = how sure), which is what
+// [`soft_bits`] makes of a symbol: M17 and DMR carry a dibit per symbol, its first bit the level's sign.
+
+/// Symbols a second in both modes: 4800, two bits each, 9600 bit/s.
+pub const SYMBOLS_HZ: u32 = 4_800;
+
+/// Characters a callsign (an M17 address) can have: nine of the alphabet, and a hash address's `#`.
+pub const CALLSIGN_CHARS: usize = um17::address::CHARS + 1;
+
+/// Longest text a finding carries. A DMR short message is 34 octets at most; an M17 packet's SMS can be longer,
+/// and is cut (the finding says so).
+pub const SMS_BYTES: usize = 64;
+
+/// An M17 address as text: a callsign, `@ALL`, or a hash address.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Callsign {
+    b: [u8; CALLSIGN_CHARS],
+    len: u8,
+}
+
+impl Callsign {
+    /// No callsign: a frame heard before its link set-up, or one whose address has no text form.
+    pub const NONE: Callsign = Callsign { b: [0; CALLSIGN_CHARS], len: 0 };
+
+    /// The text of an M17 address, [`Callsign::NONE`] for a reserved or application-extended one.
+    pub fn of(addr: &um17::Address) -> Callsign {
+        let Some(t) = um17::address::decode(addr) else {
+            return Callsign::NONE;
+        };
+        let s = t.as_str().as_bytes();
+        let mut c = Callsign::NONE;
+        c.len = s.len().min(CALLSIGN_CHARS) as u8;
+        c.b[..c.len as usize].copy_from_slice(&s[..c.len as usize]);
+        c
+    }
+
+    /// The characters, always ASCII.
+    pub fn as_str(&self) -> &str {
+        // Only the address alphabet and '#' ever go in.
+        core::str::from_utf8(&self.b[..self.len as usize]).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl core::fmt::Debug for Callsign {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+/// A message's text, as a finding carries it: UTF-8, cut to [`SMS_BYTES`] when longer (`cut` says so).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SmsText {
+    b: [u8; SMS_BYTES],
+    len: u8,
+    cut: bool,
+}
+
+impl SmsText {
+    /// No text: a frame that carried none.
+    pub const NONE: SmsText = SmsText { b: [0; SMS_BYTES], len: 0, cut: false };
+
+    /// `bytes` as a finding's text, cut to what one holds.
+    pub fn of(bytes: &[u8]) -> SmsText {
+        let mut t = SmsText::NONE;
+        t.len = bytes.len().min(SMS_BYTES) as u8;
+        t.cut = bytes.len() > SMS_BYTES;
+        t.b[..t.len as usize].copy_from_slice(&bytes[..t.len as usize]);
+        t
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.b[..self.len as usize]
+    }
+
+    /// The text as UTF-8, when it is (both modes send UTF-8, and a damaged frame may not).
+    pub fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(self.as_bytes()).ok()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The text was longer than a finding holds: it is the first [`SMS_BYTES`] of it.
+    pub fn cut(&self) -> bool {
+        self.cut
+    }
+}
+
+impl core::fmt::Debug for SmsText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.as_str() {
+            Some(s) => write!(f, "{s:?}"),
+            None => write!(f, "{:?}", self.as_bytes()),
+        }
+    }
+}
+
+/// Which of M17's frames the sync burst announced.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum M17Kind {
+    /// A link set-up frame: what the transmission is, from whom, to whom.
+    Lsf,
+    /// A stream frame: a link that keeps going (voice, data, or both).
+    Stream,
+    /// A packet frame: a slice of a message.
+    Packet,
+    /// A bit error rate test frame: only its sync is read.
+    Bert,
+}
+
+impl M17Kind {
+    const fn of(s: um17::Sync) -> M17Kind {
+        match s {
+            um17::Sync::Lsf => M17Kind::Lsf,
+            um17::Sync::Stream => M17Kind::Stream,
+            um17::Sync::Packet => M17Kind::Packet,
+            um17::Sync::Bert => M17Kind::Bert,
+        }
+    }
+
+    /// A short name, for the decode log.
+    pub const fn name(self) -> &'static str {
+        match self {
+            M17Kind::Lsf => "LSF",
+            M17Kind::Stream => "stream",
+            M17Kind::Packet => "packet",
+            M17Kind::Bert => "BERT",
+        }
+    }
+}
+
+/// An M17 frame heard: what it was, who it named, and the message it carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct M17Frame {
+    pub kind: M17Kind,
+    /// The destination and source of the last link set-up frame heard: stream and packet frames do not repeat
+    /// them, so a receiver that arrived late fills them from its first LSF.
+    pub dst: Callsign,
+    pub src: Callsign,
+    /// Stream mode (else packet mode), from the TYPE field.
+    pub stream: bool,
+    /// Stream mode's data type: 1 data, 2 voice, 3 voice and data.
+    pub data_type: u8,
+    /// The channel access number, 0 to 15.
+    pub can: u8,
+    /// The TYPE field names encryption: the payload is left as it arrives.
+    pub encrypted: bool,
+    /// Stream frames: the frame number, and whether it ends the stream.
+    pub number: u16,
+    pub end: bool,
+    /// Stream frames: which of the LSF's six 40-bit chunks the LICH repeated (0 to 5).
+    pub lich: u8,
+    /// The mean confidence of the frame's soft bits: 0 (a coin toss each) to 255 (every bit at full swing).
+    pub confidence: u8,
+    /// A text message the frame carried: a packet's whole SMS, or the LSF META's blocks once all of them are in.
+    pub sms: SmsText,
+}
+
+/// The finding before any field is known.
+const NO_M17: M17Frame = M17Frame {
+    kind: M17Kind::Lsf,
+    dst: Callsign::NONE,
+    src: Callsign::NONE,
+    stream: false,
+    data_type: 0,
+    can: 0,
+    encrypted: false,
+    number: 0,
+    end: false,
+    lich: 0,
+    confidence: 0,
+    sms: SmsText::NONE,
+};
+
+/// What a DMR burst carried.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DmrData {
+    /// A control signalling block: its opcode, and the two addresses it names (`target` is the talkgroup of a
+    /// group call, `source` the caller).
+    Csbk {
+        opcode: u8,
+        target: u32,
+        source: u32,
+        group: bool,
+    },
+    /// A short message (UDT) with all its blocks in and its CRC checked: the text.
+    Sms {
+        dest: u32,
+        source: u32,
+        group: bool,
+        text: SmsText,
+    },
+    /// A voice burst: a call is up (its vocoder is not this crate's business).
+    Voice,
+    /// A data burst of a type this receiver does not read yet.
+    Other(udmr::DataType),
+}
+
+/// A DMR burst heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmrFrame {
+    /// The sync its centre carried.
+    pub sync: udmr::sync::Kind,
+    /// The colour code, 0 to 15: the Slot Type's (data) or the EMB's (voice).
+    pub cc: u8,
+    /// The TDMA channel its CACH named (1 or 2); 0 for a mobile station's burst, which has no CACH.
+    pub slot: u8,
+    pub data: DmrData,
+    /// Bits the codes put right: the Slot Type's Golay, the BPTC, the EMB.
+    pub fixed: u8,
+    /// Bits of the 48-bit sync that did not match.
+    pub sync_errors: u8,
+    /// The mean confidence of the burst's soft bits, 0 to 255.
+    pub confidence: u8,
+}
+
+/// The two soft bits a 4FSK symbol carries, the dibit's first bit first: positive a one, negative a zero, the
+/// magnitude how sure (0 an erasure, 127 certain). This is the form um17's and udmr's decoders take, and the
+/// distances are the constellation's: the first bit's boundary is zero, the second's two symbol steps out.
+///
+/// Both protocols' maps read the levels the same way (`DibitMap::M17` and `DibitMap::DMR` are equal): `00` is +1,
+/// `01` +3, `10` −1, `11` −3, so a negative level carries a *one* as its first bit and inner levels a zero as
+/// their second.
+fn soft_bits(s: &u4fsk::Symbol) -> (i8, i8) {
+    let v = s.value as i32;
+    let a = v.unsigned_abs() as i32;
+    let step = u4fsk::Symbol::SCALE as i32;
+    // The first bit is the sign: three symbol steps from its boundary at the most, so the outer level is certain.
+    let sign = ((a.min(3 * step) * 127) / (3 * step)) as i8;
+    // The second bit is inner against outer: its boundary sits two steps out, one step either side.
+    let off = a - 2 * step;
+    let mag = ((off.unsigned_abs() as i32 * 127) / step).min(127) as i8;
+    (if v < 0 { sign } else { -sign }, if off < 0 { -mag } else { mag })
+}
+
+/// M17's receiver (M17-1): the 4FSK demodulator at [`RATE_HZ`] (α 0.5) and M17's frame layer on its soft bits.
+///
+/// The chain: the sync burst (16 bits, matched exactly — the four words' patterns are two bits apart at the
+/// closest, as the specification has a receiver read them), then 368 payload bits, which the interleaver, the
+/// puncturing and the convolutional code undo before the LSF's CRC or the LICH's Golay say whether the frame is
+/// real.
+///
+/// What the air still needs and this does not have: the randomiser (stream and packet payloads, which would have to
+/// be undone before the codes see them), the preamble the demodulator locks on (the tests give it 192 symbols, the
+/// air's 16 are the bench's to check), and polarity as an operator setting — an inverted discriminator turns an
+/// LSF's sync burst into a stream frame's, which only the Golay check can refuse.
+///
+/// RAM: the packet assembler's 825 bytes and the frame buffers, about 1.3 KB, with the modem's 400.
+pub struct M17Rx {
+    demod: u4fsk::Demodulator,
+    layer: M17Layer,
+}
+
+struct M17Layer {
+    /// The sync search's window: the last sixteen hard bits, the newest in bit 0.
+    win: u16,
+    /// The frame's payload as it arrives, soft bits for um17's decoders.
+    soft: [um17::Soft; um17::PAYLOAD_BITS],
+    at: u16,
+    /// What the sync burst announced, while its 368 bits arrive.
+    sync: Option<um17::Sync>,
+    /// The payload's Σ|soft|: its confidence when the frame lands.
+    sure: u32,
+    /// The last link set-up frame heard.
+    lsf: um17::Lsf,
+    have_lsf: bool,
+    /// The LSF a superframe's six LICH chunks rebuild (a late listener), and which chunks are in.
+    chunks: [u8; um17::lsf::BYTES],
+    seen: u8,
+    /// A packet's frames, put back together (its CRC checked).
+    packet: um17::packet::Assembler,
+    /// A message being put back together from the LSF's META blocks.
+    sms: um17::sms::Sms,
+    /// Frames handed over, and frames whose sync was heard but did not decode.
+    frames: u32,
+    missed: u32,
+}
+
+impl M17Rx {
+    pub fn new(rate_hz: u32) -> Self {
+        M17Rx {
+            demod: u4fsk::Demodulator::new(u4fsk::RxConfig::m17(rate_hz)),
+            layer: M17Layer {
+                win: 0,
+                soft: [0; um17::PAYLOAD_BITS],
+                at: 0,
+                sync: None,
+                sure: 0,
+                lsf: um17::Lsf::new(),
+                have_lsf: false,
+                chunks: [0; um17::lsf::BYTES],
+                seen: 0,
+                packet: um17::packet::Assembler::new(),
+                sms: um17::sms::Sms::new(),
+                frames: 0,
+                missed: 0,
+            },
+        }
+    }
+
+    /// The demodulator's estimate of how far the transmitter is from 4800 symbols/s, parts per million: the
+    /// readback's line on a bench run.
+    pub fn clock_ppm(&self) -> i32 {
+        self.demod.clock_ppm()
+    }
+
+    /// Frames handed over since the slot got this decoder, and frames that did not decode.
+    pub fn counts(&self) -> (u32, u32) {
+        (self.layer.frames, self.layer.missed)
+    }
+}
+
+/// DMR's receiver (DMR-1): the 4FSK demodulator at [`RATE_HZ`] (α 0.2) and DMR's burst layer on its bits.
+///
+/// The chain: a 48-bit frame sync (up to four wrong bits, either polarity, as [`udmr::sync`] reads them) marks the
+/// centre of a burst, which starts 108 bits before it and is 264 bits long; on the outbound channel a 24-bit CACH
+/// precedes it, so the slot read is 288 bits and its TDMA channel comes from there. The Slot Type's Golay code and
+/// the BPTC(196,96) undo the damage, and the colour code, the CSBK's CRC or the short message's CRC say whether
+/// what came out is real. Transmit timing (the 30 ms slots) is the radio's, not here.
+pub struct DmrRx {
+    demod: u4fsk::Demodulator,
+    layer: DmrLayer,
+}
+
+/// Dibits kept for the bits a burst has before its sync: a slot with its CACH starts 132 bits (66 dibits) before
+/// it, a mobile station's burst 108 (54). A power of two, so the ring's arithmetic is a mask.
+const RING: usize = 256;
+
+struct DmrLayer {
+    /// The sync search over the received bits, either sense.
+    det: udmr::sync::SyncDetector,
+    /// The last [`RING`] dibits, and each one's confidence (the two soft bits' magnitudes added).
+    ring: [u8; RING],
+    conf: [u8; RING],
+    at: u8,
+    /// Dibits received since the slot got this decoder.
+    dibits: u32,
+    /// The slot a sync has started, while its remaining bits arrive.
+    want: Option<Want>,
+    /// A short message's PDUs: its header, then the blocks the header announced.
+    pdus: [[u8; udmr::shortdata::PDU_BYTES]; udmr::shortdata::MAX_BLOCKS + 1],
+    have: u8,
+    need: u8,
+    /// The slot being collected: Σ|soft| of its bits.
+    sure: u32,
+    /// Bursts handed over, and bursts whose sync was heard but did not decode.
+    frames: u32,
+    missed: u32,
+}
+
+/// One slot's bits being collected, after its sync said where the slot starts.
+struct Want {
+    b: [u8; udmr::SLOT_BYTES],
+    have: u16,
+    /// 288 bits for an outbound slot (its CACH and the burst), 264 for a mobile station's burst.
+    total: u16,
+    kind: udmr::sync::Kind,
+    sync_errors: u8,
+    /// The stream arrived inverted (every dibit `d + 2 mod 4`): complemented as the bits go in.
+    inverted: bool,
+}
+
+impl Want {
+    /// One dibit: its two bits, the first (the dibit's most significant) first.
+    fn push(&mut self, d: u8) {
+        let d = if self.inverted { d ^ 2 } else { d };
+        for k in [1, 0] {
+            if self.have < self.total {
+                if (d >> k) & 1 != 0 {
+                    self.b[(self.have / 8) as usize] |= 0x80 >> (self.have % 8);
+                }
+                self.have += 1;
+            }
+        }
+    }
+}
+
+impl DmrRx {
+    pub fn new(rate_hz: u32) -> Self {
+        DmrRx {
+            demod: u4fsk::Demodulator::new(u4fsk::RxConfig::dmr(rate_hz)),
+            layer: DmrLayer {
+                det: udmr::sync::SyncDetector::new(4),
+                ring: [0; RING],
+                conf: [0; RING],
+                at: 0,
+                dibits: 0,
+                want: None,
+                pdus: [[0; udmr::shortdata::PDU_BYTES]; udmr::shortdata::MAX_BLOCKS + 1],
+                have: 0,
+                need: 0,
+                sure: 0,
+                frames: 0,
+                missed: 0,
+            },
+        }
+    }
+
+    /// The demodulator's estimate of how far the transmitter is from 4800 symbols/s, parts per million.
+    pub fn clock_ppm(&self) -> i32 {
+        self.demod.clock_ppm()
+    }
+
+    /// Bursts handed over since the slot got this decoder, and bursts that did not decode.
+    pub fn counts(&self) -> (u32, u32) {
+        (self.layer.frames, self.layer.missed)
+    }
+}
+
+impl M17Layer {
+    fn symbol(&mut self, s: u4fsk::Symbol, found: &mut impl FnMut(Found)) {
+        let (first, second) = soft_bits(&s);
+        self.bit(first, found);
+        self.bit(second, found);
+    }
+
+    /// One bit through the sync search, or into the frame the sync announced.
+    fn bit(&mut self, soft: um17::Soft, found: &mut impl FnMut(Found)) {
+        self.win = (self.win << 1) | (soft > 0) as u16;
+        match self.sync {
+            Some(kind) => {
+                self.soft[self.at as usize] = soft;
+                self.sure += soft.unsigned_abs() as u32;
+                self.at += 1;
+                if self.at as usize == um17::PAYLOAD_BITS {
+                    self.sync = None;
+                    self.frame(kind, found);
+                }
+            }
+            None => {
+                if let Some(kind) = um17::Sync::of(self.win) {
+                    self.sync = Some(kind);
+                    self.at = 0;
+                    self.sure = 0;
+                }
+            }
+        }
+    }
+
+    /// A frame's 368 bits are in: decode it by what its sync burst said it is, and hand it over when its own
+    /// check (a CRC, a Golay code) says it is real.
+    #[inline(never)]
+    fn frame(&mut self, kind: um17::Sync, found: &mut impl FnMut(Found)) {
+        let mut f = self.known();
+        f.kind = M17Kind::of(kind);
+        f.confidence = (self.sure / um17::PAYLOAD_BITS as u32).min(255) as u8;
+        match kind {
+            um17::Sync::Lsf => {
+                let Some(l) = um17::Lsf::decode(&self.soft) else {
+                    self.missed += 1;
+                    return;
+                };
+                self.take_lsf(l, &mut f);
+                self.frames += 1;
+                found(Found::M17(&f));
+            }
+            um17::Sync::Stream => {
+                let Some((s, lich)) = um17::StreamFrame::decode(&self.soft) else {
+                    self.missed += 1;
+                    return;
+                };
+                f.number = s.number;
+                f.end = s.end;
+                f.lich = lich.count;
+                self.chunk(&lich, &mut f);
+                self.frames += 1;
+                found(Found::M17(&f));
+            }
+            um17::Sync::Packet => {
+                let Some(p) = um17::packet::PacketFrame::decode(&self.soft) else {
+                    self.missed += 1;
+                    return;
+                };
+                match self.packet.push(&p) {
+                    // A middle frame of a packet: nothing to hand over yet.
+                    None => {}
+                    Some(Ok(_)) => {
+                        if let Some(t) = um17::sms::text(self.packet.data()) {
+                            f.sms = SmsText::of(t.as_bytes());
+                        }
+                        self.frames += 1;
+                        found(Found::M17(&f));
+                    }
+                    // A frame lost, or the packet's CRC failed: it is dropped, never handed over wrong.
+                    Some(Err(_)) => self.missed += 1,
+                }
+            }
+            // A bit error rate test: its sync is all this receiver reads of it.
+            um17::Sync::Bert => {
+                self.frames += 1;
+                found(Found::M17(&f));
+            }
+        }
+    }
+
+    /// A finding's fields the last link set-up frame gives.
+    fn known(&self) -> M17Frame {
+        let mut f = NO_M17;
+        if self.have_lsf {
+            f.dst = Callsign::of(&self.lsf.dst);
+            f.src = Callsign::of(&self.lsf.src);
+            f.stream = self.lsf.kind.is_stream();
+            f.data_type = self.lsf.kind.data_type;
+            f.can = self.lsf.kind.can;
+            f.encrypted = self.lsf.kind.encryption != um17::lsf::ENC_NONE;
+        }
+        f
+    }
+
+    /// A link set-up frame heard: what the frames after it are, and the message its META may carry.
+    fn take_lsf(&mut self, l: um17::Lsf, f: &mut M17Frame) {
+        self.lsf = l;
+        self.have_lsf = true;
+        f.dst = Callsign::of(&l.dst);
+        f.src = Callsign::of(&l.src);
+        f.stream = l.kind.is_stream();
+        f.data_type = l.kind.data_type;
+        f.can = l.kind.can;
+        f.encrypted = l.kind.encryption != um17::lsf::ENC_NONE;
+        if l.kind.meta() == um17::Meta::Text {
+            if let Some(t) = self.sms.push(&l.meta) {
+                f.sms = SmsText::of(t.as_bytes());
+            }
+        }
+    }
+
+    /// One chunk of the LSF out of a stream frame's LICH: the six of a superframe rebuild it, so a receiver that
+    /// arrived late learns what it is listening to.
+    fn chunk(&mut self, lich: &um17::Lich, f: &mut M17Frame) {
+        let at = lich.count as usize * um17::stream::CHUNK_BITS;
+        um17::bits::copy(&mut self.chunks, at, &lich.chunk, 0, um17::stream::CHUNK_BITS);
+        self.seen |= 1 << lich.count;
+        if self.seen == 0x3F {
+            self.seen = 0;
+            let bytes = self.chunks;
+            if let Some(l) = um17::Lsf::from_bytes(&bytes) {
+                self.take_lsf(l, f);
+            }
+        }
+    }
+}
+
+impl DmrLayer {
+    /// Put a dibit in the ring and through the sync search, and into the slot being collected.
+    ///
+    /// The search sees *every* dibit, collected slot or not: its bit positions are the stream's, and the slot
+    /// that follows a burst starts from them.
+    fn symbol(&mut self, s: u4fsk::Symbol, found: &mut impl FnMut(Found)) {
+        let (first, second) = soft_bits(&s);
+        let d = (((first > 0) as u8) << 1) | (second > 0) as u8;
+        self.ring[self.at as usize] = d;
+        self.conf[self.at as usize] = first.unsigned_abs() + second.unsigned_abs();
+        self.at = self.at.wrapping_add(1) & ((RING - 1) as u8);
+        self.dibits = self.dibits.saturating_add(1);
+        let hit = self.det.push(first > 0).or_else(|| self.det.push(second > 0));
+        if let Some(w) = &mut self.want {
+            w.push(d);
+            self.sure += first.unsigned_abs() as u32 + second.unsigned_abs() as u32;
+            if w.have == w.total {
+                let w = self.want.take().expect("a slot being collected");
+                let confidence = (self.sure / w.total as u32).min(255) as u8;
+                self.sure = 0;
+                self.slot(&w, confidence, found);
+            }
+        } else if let Some(hit) = hit {
+            self.start(&hit);
+        }
+    }
+
+    /// The dibit at absolute index `j`, the newest being `dibits - 1`, and its confidence.
+    fn get(&self, j: u32) -> (u8, u8) {
+        let back = (self.dibits - 1 - j) as usize & (RING - 1);
+        let i = (self.at as usize + RING - 1 - back) & (RING - 1);
+        (self.ring[i], self.conf[i])
+    }
+
+    /// A sync found: the slot it centres starts in the ring, and the rest of it arrives from here.
+    fn start(&mut self, hit: &udmr::sync::Hit) {
+        // An outbound slot starts 132 bits before its sync (a 24-bit CACH, then the burst's 108); a mobile
+        // station's burst 108, its 2,5 ms guard time no CACH at all.
+        let out = hit.kind.is_outbound();
+        let back: u64 = if out { 132 } else { 108 };
+        let total = if out { udmr::SLOT_BITS as u16 } else { udmr::BURST_BITS as u16 };
+        let sync = hit.at / 2;
+        if hit.at < back || (self.dibits as u64) < sync + 24 {
+            return; // the slot's start is older than the ring (the capture began inside it)
+        }
+        let mut w = Want { b: [0; udmr::SLOT_BYTES], have: 0, total, kind: hit.kind, sync_errors: hit.errors, inverted: hit.inverted };
+        let mut sure = 0u32;
+        for j in (sync - back / 2)..(sync + 24) {
+            let (d, c) = self.get(j as u32);
+            w.push(d);
+            sure += c as u32;
+        }
+        self.sure = sure;
+        self.want = Some(w);
+    }
+
+    /// A slot's bits are all in: the CACH's channel and the burst, then what the burst carries.
+    #[inline(never)]
+    fn slot(&mut self, w: &Want, confidence: u8, found: &mut impl FnMut(Found)) {
+        if w.total as usize == udmr::SLOT_BITS {
+            let Ok((slot, fixed)) = udmr::OutboundSlot::parse(udmr::Bits::new(&w.b, udmr::SLOT_BITS)) else {
+                self.missed += 1;
+                return;
+            };
+            let channel = match slot.cach.channel {
+                udmr::TdmaChannel::One => 1,
+                udmr::TdmaChannel::Two => 2,
+            };
+            self.burst(&slot.burst, channel, fixed, w, confidence, found);
+        } else {
+            let Ok(b) = udmr::Burst::from_bits(udmr::Bits::new(&w.b, udmr::BURST_BITS)) else {
+                self.missed += 1;
+                return;
+            };
+            self.burst(&b, 0, 0, w, confidence, found);
+        }
+    }
+
+    /// One burst: its colour code and data type from the Slot Type, then the payload's own check.
+    #[inline(never)]
+    fn burst(&mut self, b: &udmr::Burst, slot: u8, fixed: u8, w: &Want, confidence: u8, found: &mut impl FnMut(Found)) {
+        let mut f = DmrFrame { sync: w.kind, cc: 0, slot, data: DmrData::Voice, fixed, sync_errors: w.sync_errors, confidence };
+        if w.kind.is_voice() {
+            // A voice burst: the call is up, and its colour code is the EMB's.
+            if let Ok((emb, e)) = b.emb() {
+                f.cc = emb.cc;
+                f.fixed = f.fixed.saturating_add(e);
+            }
+            self.frames += 1;
+            found(Found::Dmr(&f));
+            return;
+        }
+        let Ok((st, e)) = b.slot_type() else {
+            self.missed += 1;
+            return;
+        };
+        f.cc = st.cc;
+        f.fixed = f.fixed.saturating_add(e);
+        match st.data_type {
+            udmr::DataType::Csbk => {
+                let Ok(c) = udmr::Csbk::from_burst(b, None) else {
+                    self.missed += 1;
+                    return;
+                };
+                f.data = csbk(&c);
+                self.frames += 1;
+                found(Found::Dmr(&f));
+            }
+            dt @ (udmr::DataType::DataHeader | udmr::DataType::RateHalfData | udmr::DataType::RateOneData) => {
+                self.message(b, dt, &mut f, found);
+            }
+            dt => {
+                f.data = DmrData::Other(dt);
+                self.frames += 1;
+                found(Found::Dmr(&f));
+            }
+        }
+    }
+
+    /// A short message: its header says how many blocks follow, and the last block's CRC checks the whole.
+    #[inline(never)]
+    fn message(&mut self, b: &udmr::Burst, dt: udmr::DataType, f: &mut DmrFrame, found: &mut impl FnMut(Found)) {
+        let Ok((pdu, e)) = b.pdu() else {
+            self.missed += 1;
+            return;
+        };
+        f.fixed = f.fixed.saturating_add(e);
+        if dt == udmr::DataType::DataHeader {
+            let Ok(h) = udmr::shortdata::UdtHeader::parse(udmr::Bits::full(&pdu)) else {
+                self.missed += 1;
+                return;
+            };
+            self.pdus[0] = pdu;
+            self.have = 1;
+            self.need = h.appended.min(udmr::shortdata::MAX_BLOCKS as u8);
+            // The header alone is not a message: it is handed over when its last block is in.
+            return;
+        }
+        if self.have == 0 || self.have as usize > udmr::shortdata::MAX_BLOCKS {
+            self.missed += 1; // a block with no header: the header was lost
+            return;
+        }
+        self.pdus[self.have as usize] = pdu;
+        self.have += 1;
+        if self.have != self.need + 1 {
+            return;
+        }
+        self.have = 0;
+        let mut slices = [udmr::Bits::empty(); udmr::shortdata::MAX_BLOCKS + 1];
+        for (i, p) in self.pdus.iter().enumerate().take(self.need as usize + 1) {
+            slices[i] = udmr::Bits::full(p);
+        }
+        let Ok(m) = udmr::ShortData::parse(&slices[..self.need as usize + 1]) else {
+            self.missed += 1;
+            return;
+        };
+        // ISO 8859-1 to UTF-8 is two octets a character at the most.
+        let mut text = [0u8; udmr::shortdata::MAX_DATA * 2];
+        let n = m.text(&mut text).unwrap_or(0);
+        f.data = DmrData::Sms { dest: m.header.dest, source: m.header.source, group: m.header.group, text: SmsText::of(&text[..n]) };
+        self.frames += 1;
+        found(Found::Dmr(f));
+    }
+}
+
+/// A CSBK as a finding: its opcode and the two addresses it names.
+fn csbk(c: &udmr::Csbk) -> DmrData {
+    use udmr::Pdu;
+    let (target, source, group) = match c.pdu {
+        Pdu::UuVoiceRequest { target, source, .. } => (target, source, false),
+        Pdu::UuVoiceAnswer { target, source, .. } => (target, source, false),
+        Pdu::Preamble { group, target, source, .. } => (target, source, group),
+        Pdu::BsOutboundActivation { bs, source } => (bs, source, true),
+        Pdu::Nack { target, source, .. } => (target, source, false),
+        Pdu::Unknown { .. } => (0, 0, false),
+    };
+    DmrData::Csbk { opcode: c.opcode().bits(), target, source, group }
 }
 
 /// The SSTV decoder's lines, to the slot's caller.
@@ -79,6 +825,16 @@ impl Decoder {
         Decoder::Sstv(usstv::Decoder::new(RATE_HZ))
     }
 
+    /// M17 (M17-1): the 4FSK modem and its frames.
+    pub fn m17() -> Self {
+        Decoder::M17(M17Rx::new(RATE_HZ))
+    }
+
+    /// DMR Tier II (DMR-1): the 4FSK modem and its bursts.
+    pub fn dmr() -> Self {
+        Decoder::Dmr(DmrRx::new(RATE_HZ))
+    }
+
     /// Which screen has the slot now.
     pub fn claim(&self) -> Claim {
         match self {
@@ -105,6 +861,8 @@ impl Decoder {
             (Claim::None, DecoderKind::Off) => {}
             (Claim::None, DecoderKind::Afsk) => set_afsk(self),
             (Claim::None, DecoderKind::Dsc) => set_dsc(self),
+            (Claim::None, DecoderKind::M17) => set_m17(self),
+            (Claim::None, DecoderKind::Dmr) => set_dmr(self),
         }
     }
 
@@ -135,6 +893,8 @@ impl Decoder {
             Decoder::Dsc(d) => push_dsc(d, block, &mut found),
             Decoder::Sstv(d) => push_sstv(d, block, &mut found),
             Decoder::Acars(d) => push_acars(d, block, &mut found),
+            Decoder::M17(d) => push_m17(d, block, &mut found),
+            Decoder::Dmr(d) => push_dmr(d, block, &mut found),
         }
     }
 }
@@ -142,6 +902,16 @@ impl Decoder {
 #[inline(never)]
 fn set_sstv(d: &mut Decoder) {
     *d = Decoder::sstv();
+}
+
+#[inline(never)]
+fn set_m17(d: &mut Decoder) {
+    *d = Decoder::m17();
+}
+
+#[inline(never)]
+fn set_dmr(d: &mut Decoder) {
+    *d = Decoder::dmr();
 }
 
 #[inline(never)]
@@ -186,6 +956,21 @@ fn push_sstv<F: FnMut(Found)>(d: &mut usstv::Decoder, block: &[i16], found: &mut
 #[inline(never)]
 fn push_acars<F: FnMut(Found)>(d: &mut crate::acarsrx::Demod, block: &[i16], found: &mut F) {
     d.feed(block, |f| found(Found::Acars(f)));
+}
+
+/// M17-1: one block of audio through the modem and into the frame layer. The demodulator and the layer are
+/// borrowed apart: `push_each` holds its own half while the closure takes the other.
+#[inline(never)]
+fn push_m17<F: FnMut(Found)>(d: &mut M17Rx, block: &[i16], found: &mut F) {
+    let M17Rx { demod, layer } = d;
+    demod.push_each(block, |s| layer.symbol(s, found));
+}
+
+/// DMR-1: the same for DMR's bursts.
+#[inline(never)]
+fn push_dmr<F: FnMut(Found)>(d: &mut DmrRx, block: &[i16], found: &mut F) {
+    let DmrRx { demod, layer } = d;
+    demod.push_each(block, |s| layer.symbol(s, found));
 }
 
 const _: () = assert!(core::mem::size_of::<Decoder>() <= BUDGET);

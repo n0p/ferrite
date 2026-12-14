@@ -352,6 +352,19 @@ pub enum DecoderKind {
     Off,
     Afsk,
     Dsc,
+    /// M17 (M17-1): the 4FSK modem and M17's frames, in the one decoder slot.
+    M17,
+    /// DMR Tier II (DMR-1): the 4FSK modem and DMR's bursts, in the one decoder slot.
+    Dmr,
+}
+
+impl DecoderKind {
+    /// Whether this decoder demodulates 4FSK. The DSP task's capture then takes the data path
+    /// ([`crate::audio::Decim::wide`]: flat to 8 kHz, where the 4 kHz a 9600 bit/s stream needs is), and the Radio
+    /// task's chip the data route (`AfOut::Raw(9)`, REG_2B's filters off, REG_43 at the measured 25 kHz data word).
+    pub const fn data(self) -> bool {
+        matches!(self, DecoderKind::M17 | DecoderKind::Dmr)
+    }
 }
 
 /// The receiver's state now, published by the Radio task, drawn by the UI.

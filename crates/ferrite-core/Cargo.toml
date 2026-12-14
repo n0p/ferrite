@@ -21,6 +21,11 @@ upocsag.workspace = true
 udsc.workspace = true
 udsp.workspace = true
 usstv.workspace = true
+# The 4FSK modes (M17-1, DMR-1): the modem both share, and each protocol's frame layer. Path dependencies:
+# the workspace's list is the radio's, and these three join it when their modes have screens.
+u4fsk = { path = "../../digimodes/u4fsk" }
+um17 = { path = "../../digimodes/um17" }
+udmr = { path = "../../digimodes/udmr" }
 
 [dev-dependencies]
 ferrite-fuzzkit.workspace = true
