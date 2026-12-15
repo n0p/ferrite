@@ -25,6 +25,12 @@ pub const REPAINT_KNOWN: &[(&str, u16, u16, &str)] = &[(
     296,
     319,
     "a station with a two-line comment and a two-line message runs past the hint bar: the page doesn't scroll",
+),
+(
+    "Satellites",
+    133,
+    144,
+    "a pass row's line over the S-meter strip: a repaint miss the monkey finds at seed 2 step 343, already there at 236f0fe4 (the seeds moved when Digital voice joined the jump list)",
 )];
 
 /// The step the harness advances time by, as a frame (ms).

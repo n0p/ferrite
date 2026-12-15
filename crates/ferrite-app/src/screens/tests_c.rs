@@ -619,6 +619,7 @@ fn states_are_small() {
         ("recall", size_of::<recall::Recall>()),
         ("options", size_of::<opts::Options>()),
         ("sms", size_of::<sms::Sms>()),
+        ("dmrcontacts", size_of::<dmr::DmrContacts>()),
     ];
     std::println!("Screen {} bytes; {sizes:?}", size_of::<Screen>());
     for (name, n) in sizes {

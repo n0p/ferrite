@@ -34,7 +34,7 @@ const FOR: [TextFor; 19] = [
     TextFor::ReplyTo,
     TextFor::DmrChanTg(0),
     TextFor::DmrTg,
-    TextFor::Callsign,
+    TextFor::DmrTarget,
 ];
 
 /// The keys text entry uses most, and the rest now and then.
@@ -101,7 +101,7 @@ fn fuzz_text_entry() {
                 if let Screen::Text(x) = app.screen() {
                     let to = x.to;
                     assert!(app.text.len() <= to.max(), "{:?}: {} bytes, takes {}", to, app.text.len(), to.max());
-                    if matches!(to, TextFor::Capcode | TextFor::Clock | TextFor::DmrId | TextFor::DmrTg | TextFor::DmrChanTg(_)) {
+                    if matches!(to, TextFor::Capcode | TextFor::Clock | TextFor::DmrId | TextFor::DmrTg | TextFor::DmrChanTg(_) | TextFor::DmrTarget) {
                         assert!(app.text.as_bytes().iter().all(u8::is_ascii_digit), "{to:?}: {:?}", app.text.as_bytes());
                     }
                 }

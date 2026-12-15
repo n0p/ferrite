@@ -25,7 +25,7 @@ pub const MAX_PAYLOAD: usize = 1024;
 /// [`MAX_PAYLOAD`], which stays the most a read accepts (records from other versions; the format is unchanged). A
 /// field added to the settings or the slots fails `save_buffer_fits_the_payload` (tests/store.rs) until this
 /// grows with it.
-pub const SAVE_LEN: usize = 667;
+pub const SAVE_LEN: usize = 669;
 const _: () = assert!(SAVE_LEN <= MAX_PAYLOAD);
 const COPIES: [u32; 2] = [SETTINGS.start, SETTINGS.start + crate::SECTOR];
 

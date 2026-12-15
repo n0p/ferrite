@@ -358,12 +358,10 @@ fn strip_off_while_broadcast() {
 #[test]
 fn dmr_channel_table_journey() {
     let mut r = Radio::new();
+    // Tools -> Digital voice (0 3 9) -> DMR (2)
     r.run("menu 0 3; wait 200ms");
-    for _ in 0..9 {
-        r.press(Key::Down);
-    }
-    r.press(Key::Menu);
-    r.wait(200);
+    r.expect_text("Digital voice");
+    r.run("type 9; wait 200ms; type 2; wait 200ms");
     r.expect_screen("DMR");
     r.run("hold OK; expect screen \"Options\"; press 4; expect screen \"DMR channels\"");
     r.expect_text("defaults");

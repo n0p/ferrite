@@ -654,10 +654,15 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
             let all = opts::rows(o.of);
             let bad = opts::malformed(o.of, cx.store.data()); // APRS-59.10
             for (i, (label, act, _)) in all.iter().enumerate() {
-                let v: &[u8] = match act {
-                    opts::Act::Open(screens::nav::Dest::AprsTraffic) if bad.0 > 0 => bad.1.as_bytes(),
-                    opts::Act::Open(_) => b">",
-                    _ => b"",
+                let mut vbuf = Buf::<24>::new();
+                let v: &[u8] = if opts::right_text(app, cx.store, act, &mut vbuf) {
+                    vbuf.as_bytes()
+                } else {
+                    match act {
+                        opts::Act::Open(screens::nav::Dest::AprsTraffic) if bad.0 > 0 => bad.1.as_bytes(),
+                        opts::Act::Open(_) => b">",
+                        _ => b"",
+                    }
                 };
                 row(d, i as u8 + 1, label.as_bytes(), v, i as u8 == o.row, false, false);
             }
@@ -781,6 +786,7 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::Dmr(m) => dmr_lines(cx, &m, d),
         Screen::DmrSetup(s) => dmr_setup_lines(app, &s, d),
         Screen::DmrChannels(s) => dmr_channels_lines(app, cx, &s, d),
+        Screen::DmrContacts(s) => dmr_contacts_lines(cx, &s, d),
         Screen::Sms(s) => sms_lines(app, cx, &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
@@ -1103,6 +1109,25 @@ fn dmr_channels_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::dmr::
         let e = screens::dmr::channel_dmr(app, cx.store, s.num);
         kns(l, "cc ts tg", &[e.cc as u32, e.ts as u32, e.tg]);
         kn(l, "entry", cx.store.data().dmr_channel(s.num).is_some() as u32);
+    }
+}
+
+/// DMR's contact and talkgroup picker (chapter 28b, DMR-1): `dmrcontacts sel=0 n=257 num=0 kind=1
+/// name="Hub" id=9`, the selected row and its contact when it is one.
+fn dmr_contacts_lines<S: ChannelStore>(cx: &Cx<S>, s: &screens::dmr::DmrContacts, d: &mut Desc) {
+    use crate::dmr::DMR_CONTACTS;
+    let data = cx.store.data();
+    let n = DMR_CONTACTS as u16 + 1;
+    let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+    let cur = s.cur.shown(n, screens::lists::ROWS2C, &keep);
+    let Some(l) = d.ln() else { return };
+    l.push(b"dmrcontacts");
+    kns(l, "sel top n", &[cur.sel as u32, cur.top as u32, n as u32]);
+    if cur.sel < DMR_CONTACTS as u16 {
+        if let Some(c) = data.dmr_contact(cur.sel as u8) {
+            kns(l, "kind id", &[c.kind as u32, c.id]);
+            kq(l, "name", c.name.as_bytes());
+        }
     }
 }
 
@@ -1691,6 +1716,7 @@ pub fn id(s: Screen) -> &'static str {
         Screen::Dmr(_) => "Dmr",
         Screen::DmrSetup(_) => "DmrSetup",
         Screen::DmrChannels(_) => "DmrChannels",
+        Screen::DmrContacts(_) => "DmrContacts",
         Screen::Sms(_) => "Sms",
     }
 }

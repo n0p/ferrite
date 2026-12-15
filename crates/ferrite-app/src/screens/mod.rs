@@ -198,13 +198,15 @@ pub enum Screen {
     Sstv(sstv::Sstv),
     /// ACARS messages (chapter 27b, on trial).
     Acars(acars::Acars),
-    /// M17 (chapter 28b, MENU 0 3 9): the last frame's card.
+    /// M17 (chapter 28b, MENU 0 3 9 1): the last frame's card.
     M17(m17::M17),
-    /// DMR (chapter 28b, MENU 0 3 10): the last burst's card, and its settings page.
+    /// DMR (chapter 28b, MENU 0 3 9 2): the last burst's card, and its settings page.
     Dmr(dmr::Dmr),
     DmrSetup(dmr::DmrSetup),
     /// DMR's per-channel table (chapter 28b, DMR-1): the channel list and its CC/TS/TG editor.
     DmrChannels(dmr::DmrChannels),
+    /// DMR's contact and talkgroup picker (chapter 28b, DMR-1): the quick menu's target list.
+    DmrContacts(dmr::DmrContacts),
     /// The short messages kept for either digital mode (C20, C21): the list, one read, one written.
     Sms(sms::Sms),
 }
@@ -276,6 +278,7 @@ macro_rules! each {
             Screen::Dmr($s) => $e,
             Screen::DmrSetup($s) => $e,
             Screen::DmrChannels($s) => $e,
+            Screen::DmrContacts($s) => $e,
             Screen::Sms($s) => $e,
         }
     };

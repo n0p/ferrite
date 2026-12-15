@@ -58,11 +58,13 @@ pub enum TextFor {
     DmrTg,
     /// DMR's per-channel talkgroup (chapter 28b, DMR-1): digits, 24 bits, for channel `n`'s table entry.
     DmrChanTg(u16),
+    /// DMR's quick-menu target (chapter 28b): a talkgroup or contact ID, digits, 24 bits.
+    DmrTarget,
     /// M17's default destination (chapter 28b, M17-2): a callsign or `@ALL`.
     M17Dst,
 }
 
-crate::screens::shared::mix_variants!(TextFor { ChannelName, Channel(n), SaveName, Zone(z), Preset(n), Callsign, PowerOn, DtmfName(n), GridFixed, GridWaypoint, Capcode, Clock, AprsPath, ContactCall, ContactName, ReplyTo, DmrId, DmrTg, DmrChanTg(n), M17Dst });
+crate::screens::shared::mix_variants!(TextFor { ChannelName, Channel(n), SaveName, Zone(z), Preset(n), Callsign, PowerOn, DtmfName(n), GridFixed, GridWaypoint, Capcode, Clock, AprsPath, ContactCall, ContactName, ReplyTo, DmrId, DmrTg, DmrChanTg(n), DmrTarget, M17Dst });
 
 /// What a text takes: any text, a channel name (the name set, CHAN-31), capitals and digits (a callsign, a grid
 /// square), digits only, or a path (capitals and digits with # typing the comma between entries).
@@ -95,6 +97,7 @@ impl TextFor {
             TextFor::ReplyTo => "Reply to",
             TextFor::DmrId => "DMR ID",
             TextFor::DmrTg | TextFor::DmrChanTg(_) => "DMR talkgroup",
+            TextFor::DmrTarget => "DMR target",
             TextFor::M17Dst => "M17 destination",
         }
     }
@@ -109,7 +112,7 @@ impl TextFor {
             TextFor::Capcode => 7,
             TextFor::Clock => 12,
             // chapter 28b: a 24-bit number is eight digits; the M17 destination is the settings' ten characters
-            TextFor::DmrId | TextFor::DmrTg | TextFor::DmrChanTg(_) => 8,
+            TextFor::DmrId | TextFor::DmrTg | TextFor::DmrChanTg(_) | TextFor::DmrTarget => 8,
             TextFor::M17Dst => 10,
             _ => 16,
         }
@@ -155,6 +158,7 @@ impl TextFor {
                 let _ = uwrite!(b, "{}", super::dmr::channel_dmr(app, store, n).tg);
                 b
             }
+            TextFor::DmrTarget => Buf::new(),
             TextFor::M17Dst => Buf::from(app.set.m17_dst.as_bytes()),
         }
     }
@@ -162,7 +166,7 @@ impl TextFor {
     fn kind(self) -> Kind {
         match self {
             TextFor::Callsign | TextFor::GridFixed | TextFor::GridWaypoint | TextFor::ContactCall => Kind::Caps,
-            TextFor::Capcode | TextFor::Clock | TextFor::DmrId | TextFor::DmrTg | TextFor::DmrChanTg(_) => Kind::Digits,
+            TextFor::Capcode | TextFor::Clock | TextFor::DmrId | TextFor::DmrTg | TextFor::DmrChanTg(_) | TextFor::DmrTarget => Kind::Digits,
             TextFor::AprsPath => Kind::Path,
             TextFor::ReplyTo => Kind::Pattern,
             // `@ALL` and a hash address's `#` come from the symbols page; what the address encoder takes is checked
@@ -513,6 +517,8 @@ fn keep(to: TextFor, app: &mut App, store: &impl ChannelStore) {
                 return app.toast_t(b"DMR talkgroup", txt!("1 to 16777215"));
             }
             app.set.dmr_tg = v;
+            app.set.dmr_to_kind = super::dmr::TO_NONE;
+            app.set.dmr_to_idx = 0xFF;
         }
         TextFor::DmrChanTg(n) => {
             // chapter 28b, DMR-1: the same range, into this channel's table entry
@@ -526,10 +532,19 @@ fn keep(to: TextFor, app: &mut App, store: &impl ChannelStore) {
                 return app.toast_t(b"DMR channels", txt!("not saved"));
             }
         }
+        TextFor::DmrTarget => {
+            // chapter 28b: the quick menu's talkgroup or contact, 1 to 24 bits; a matching table entry brings its
+            // name and kind with it
+            let v = t.as_bytes().iter().fold(0u32, |a, &c| a.saturating_mul(10).saturating_add((c - b'0') as u32));
+            if v == 0 || v > 0x00FF_FFFF {
+                return app.toast_t(b"DMR target", txt!("1 to 16777215"));
+            }
+            super::dmr::set_target_id(app.set, v, store);
+        }
         TextFor::M17Dst => {
             // chapter 28b, M17-2: what the M17 address encoder takes, an address word or `@ALL`; empty is none set
             if !t.is_empty() && !super::m17::addr_ok(t.as_bytes()) {
-                return app.toast_t(b"M17 destination", txt!("a callsign, or @ALL"));
+                return app.toast_t(b"M17 destination", txt!("callsign or @ALL"));
             }
             app.set.m17_dst = crate::settings::Text::EMPTY;
             t.as_bytes().iter().for_each(|&c| _ = app.set.m17_dst.push(c.to_ascii_uppercase()));
