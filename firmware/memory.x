@@ -220,6 +220,13 @@ SECTIONS
     *(.text.log10f);
     *(.text.logf);
     *(.text.expf);
+    /* Voice task's thread-mode glue (voice feature only): the microphone
+     * encoding pump and RX decode wrapper, never in interrupt context (the
+     * DSP task's mic_push/feed_gen stay fast). */
+    *(.text.*7ferrite5voice11___task_task*);
+    *(.text.*7ferrite5voice13tx_encode_one*);
+    *(.text.*7ferrite5voice16wait_queue_space*);
+    *(.text.*7ferrite5voice6handle*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
     . = ALIGN(4);

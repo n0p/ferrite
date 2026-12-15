@@ -351,12 +351,175 @@ impl DmrGen {
     }
 }
 
+/// The next symbol of an M17 voice transmission, or None while waiting for a
+/// stream frame (or once the EoT marker is done).
+#[cfg(feature = "voice")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VStage {
+    Preamble,
+    Lsf,
+    Stream,
+    Eot,
+    Done,
+}
+
+/// Streaming M17 voice transmitter: a 192-symbol preamble, one LSF stream
+/// voice frame, stream frames as the voice task encodes them (each with its
+/// LICH chunk and frame number), then the 192-symbol EoT marker once a frame
+/// with the EOS bit has played.  The caller pushes the already randomized
+/// 46-byte stream payloads ([`crate::voice::encode_voice_payload`]); the
+/// generator holds a three-frame ring so the DSP task can refill it ahead.
+///
+/// M17 voice layout: preamble §1.4.1, LSF stream `DATA_TYPE_VOICE` §2.7,
+/// stream frames §2.8.1 (LICH + frame number/payload) and EoT §1.4.5.
+#[cfg(feature = "voice")]
+pub struct M17VoiceGen {
+    lsf_frame: [u8; M17_FRAME_BYTES],
+    frames: [[u8; M17_FRAME_BYTES]; 3],
+    ends: [bool; 3],
+    head: u8,
+    len: u8,
+    stage: VStage,
+    bit: u16,
+    idx: u16,
+    out: ModOut,
+}
+
+#[cfg(feature = "voice")]
+impl M17VoiceGen {
+    /// A voice stream from `src` to `dst` (48-bit M17 addresses); `None` for a
+    /// reserved zero address.
+    pub fn new(src: &[u8; 6], dst: &[u8; 6]) -> Option<Self> {
+        let lsf = crate::voice::voice_lsf(src, dst)?;
+        let mut payload = [0u8; um17::PAYLOAD_BYTES];
+        lsf.encode(&mut payload);
+        let mut lsf_frame = [0u8; M17_FRAME_BYTES];
+        lsf_frame[..2].copy_from_slice(&um17::Sync::Lsf.to_bytes());
+        lsf_frame[2..].copy_from_slice(&payload);
+        let cfg = TxConfig { amp: M17_TX_AMP, ..TxConfig::m17(RATE_HZ) };
+        Some(M17VoiceGen {
+            lsf_frame,
+            frames: [[0; M17_FRAME_BYTES]; 3],
+            ends: [false; 3],
+            head: 0,
+            len: 0,
+            stage: VStage::Preamble,
+            bit: 0,
+            idx: 0,
+            out: ModOut::new(cfg),
+        })
+    }
+
+    /// Whether the generator's three-frame ring has room for another stream
+    /// payload (and the stream is not at its EoT).
+    pub fn wants_frame(&self) -> bool {
+        self.len < 3 && !matches!(self.stage, VStage::Eot | VStage::Done)
+    }
+
+    /// Queue one encoded stream payload (46 bytes after the stream sync burst),
+    /// with `end` marking the EOS frame.  False when the ring is full or the
+    /// transmission is ending.
+    pub fn push_payload(&mut self, payload: &[u8; um17::PAYLOAD_BYTES], end: bool) -> bool {
+        if !self.wants_frame() {
+            return false;
+        }
+        let at = (self.head as usize + self.len as usize) % 3;
+        let f = &mut self.frames[at];
+        f[..2].copy_from_slice(&um17::Sync::Stream.to_bytes());
+        f[2..].copy_from_slice(payload);
+        self.ends[at] = end;
+        self.len += 1;
+        true
+    }
+
+    fn next_symbol(&mut self) -> Option<i8> {
+        loop {
+            match self.stage {
+                VStage::Preamble => {
+                    if self.idx as usize >= M17_PREAMBLE_SYMBOLS {
+                        self.stage = VStage::Lsf;
+                        self.idx = 0;
+                        self.bit = 0;
+                        continue;
+                    }
+                    let s = if self.idx % 2 == 0 { 3 } else { -3 };
+                    self.idx += 1;
+                    return Some(s);
+                }
+                VStage::Lsf => {
+                    let d = (frame_bit(&self.lsf_frame, self.bit) << 1) | frame_bit(&self.lsf_frame, self.bit + 1);
+                    let s = DibitMap::M17.symbol(d);
+                    self.bit += 2;
+                    if self.bit >= M17_FRAME_BITS {
+                        self.bit = 0;
+                        self.stage = VStage::Stream;
+                    }
+                    return Some(s);
+                }
+                VStage::Stream => {
+                    if self.len == 0 {
+                        return None;
+                    }
+                    let f = &self.frames[self.head as usize];
+                    let d = (frame_bit(f, self.bit) << 1) | frame_bit(f, self.bit + 1);
+                    let s = DibitMap::M17.symbol(d);
+                    self.bit += 2;
+                    if self.bit >= M17_FRAME_BITS {
+                        self.bit = 0;
+                        let was_end = self.ends[self.head as usize];
+                        self.head = (self.head + 1) % 3;
+                        self.len -= 1;
+                        if was_end {
+                            self.stage = VStage::Eot;
+                            self.idx = 0;
+                        }
+                    }
+                    return Some(s);
+                }
+                VStage::Eot => {
+                    if self.idx as usize >= M17_EOT_SYMBOLS {
+                        self.stage = VStage::Done;
+                        return None;
+                    }
+                    let s = M17_EOT_PATTERN[(self.idx as usize) % 8];
+                    self.idx += 1;
+                    return Some(s);
+                }
+                VStage::Done => return None,
+            }
+        }
+    }
+
+    /// The next DAC1 sample.  While the stream is waiting for its next frame
+    /// (the encoder or queue fell behind) it holds the DAC at mid-scale (0);
+    /// the frame's symbols resume when one arrives.
+    pub fn next_sample(&mut self) -> Option<i16> {
+        if let Some(s) = self.out.take() {
+            return Some(s);
+        }
+        if let Some(sym) = self.next_symbol() {
+            self.out.push_symbol(sym);
+            return self.out.take();
+        }
+        if self.stage == VStage::Stream {
+            return Some(0);
+        }
+        if !self.out.tail_done {
+            self.out.flush();
+            return self.out.take();
+        }
+        None
+    }
+}
+
 /// Either mode's transmitter, as the DSP task plays it. One static signal holds it, so the M17 generator's
 /// 584 bytes and DMR's 344 share the larger footprint.
 #[allow(clippy::large_enum_variant)]
 pub enum DigiGen {
     M17(M17Gen),
     Dmr(DmrGen),
+    #[cfg(feature = "voice")]
+    M17Voice(M17VoiceGen),
 }
 
 impl DigiGen {
@@ -365,6 +528,8 @@ impl DigiGen {
         match self {
             DigiGen::M17(g) => g.next_sample(),
             DigiGen::Dmr(g) => g.next_sample(),
+            #[cfg(feature = "voice")]
+            DigiGen::M17Voice(g) => g.next_sample(),
         }
     }
 }

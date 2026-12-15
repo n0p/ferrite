@@ -92,6 +92,10 @@ pub static TXTEST: Signal<M, Option<(ferrite_core::txtest::Gen, ferrite_core::tx
 pub static DIGI_TX: Signal<M, ferrite_core::digitx::DigiGen> = Signal::new();
 #[cfg(feature = "tx")]
 pub static DIGI_DONE: Signal<M, bool> = Signal::new();
+/// M17 voice TX abort (PTT cut, timeout, safe state): stops the DSP's voice
+/// playback and microphone capture at once.
+#[cfg(all(feature = "tx", feature = "voice"))]
+pub static VOICE_TX_ABORT: Signal<M, ()> = Signal::new();
 /// One capture half, ms (the blocks [`audio::ADC_HALF`] marks: 8 ms, decision 358).
 const HALF_MS: u32 = BLOCK_IN as u32 * 1_000 / ferrite_core::audio::ADC_HZ;
 /// SSTV-2: received rows for the UI task, a ring of four (it takes each within a few ms; rows come 75 ms apart at
@@ -968,14 +972,17 @@ pub async fn task() {
                 }
                 // M17-1, DMR-1: the digital transmission out of DAC1; the capture (never with a key-up) back
                 // after it. The Radio task unkeys when DIGI_DONE says it is out.
-                OwnFrame(play_digi(gen)).await;
+                #[cfg(feature = "voice")]
+                let done = OwnFrame(play_digi_voice(gen)).await;
+                #[cfg(not(feature = "voice"))]
+                let done = OwnFrame(play_digi(gen)).await;
                 if capturing {
                     clock::for_audio().await;
                     adc::init();
                     dec = decim(listen, running);
                     audio::capture_start();
                 }
-                DIGI_DONE.signal(true);
+                DIGI_DONE.signal(done);
                 crate::chan::TERM_WAKE.signal(());
             }
         }
@@ -1172,6 +1179,91 @@ async fn play_digi(mut g: ferrite_core::digitx::DigiGen) -> bool {
     }
     audio::play_stop();
     true
+}
+
+/// M17 voice TX: DAC1 streams the generator's preamble, LSF, stream frames
+/// and EoT while the DSP task also handles the ADC's 8 ms halves (the idle
+/// BK4829's microphone codec on PA2 -> [`crate::voice::mic_push`] at 8 kHz).
+/// The generator's ring is refilled from the voice task's queue before each DAC
+/// half; on abort (a cut) or once the EOT and two silent tail halves played,
+/// capture and playback stop.
+#[cfg(all(feature = "tx", feature = "voice"))]
+#[inline(never)]
+fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::M17VoiceGen) -> bool {
+    crate::voice::feed_gen(g);
+    let mut more = true;
+    for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
+        let s = if more { g.next_sample() } else { None };
+        more &= s.is_some();
+        d.store(to_dac(s.unwrap_or(0)), Relaxed);
+    }
+    more
+}
+
+#[cfg(all(feature = "tx", feature = "voice"))]
+#[inline(never)]
+fn voice_tx_mic_half(dec: &mut ferrite_core::voice::MicDecim, half: usize) {
+    let mut out = [0i16; BLOCK_IN / ferrite_core::voice::MIC_DECIM];
+    let mut n = 0usize;
+    let base = half * BLOCK_IN;
+    for s in &audio::ADC_BUF[base..base + BLOCK_IN] {
+        dec.push(s.load(Relaxed), |x| {
+            if n < out.len() {
+                out[n] = x;
+                n += 1;
+            }
+        });
+    }
+    crate::voice::mic_push(&out[..n]);
+}
+
+#[cfg(all(feature = "tx", feature = "voice"))]
+async fn play_voice_tx(mut g: ferrite_core::digitx::M17VoiceGen) {
+    use embassy_futures::select::{select3, Either3};
+    let mut mic = ferrite_core::voice::MicDecim::new();
+    let mut more = voice_tx_fill(0, &mut g) && voice_tx_fill(1, &mut g);
+    clock::for_audio().await; // PWR-26.4
+    audio::ADC_HALF.reset();
+    audio::DAC_HALF.reset();
+    audio::play_start();
+    adc::init();
+    audio::capture_start();
+    let mut tail = 2u8;
+    loop {
+        match select3(audio::DAC_HALF.wait(), audio::ADC_HALF.wait(), VOICE_TX_ABORT.wait()).await {
+            Either3::First(h) => {
+                if more {
+                    more = voice_tx_fill(h as usize, &mut g);
+                } else {
+                    voice_silence_half(h as usize);
+                    tail -= 1;
+                    if tail == 0 {
+                        break;
+                    }
+                }
+            }
+            Either3::Second(h) => voice_tx_mic_half(&mut mic, h as usize),
+            Either3::Third(()) => break,
+        }
+    }
+    audio::capture_stop();
+    audio::play_stop();
+}
+
+/// The digital generator dispatcher for the DSP task (`voice` build): an M17
+/// voice stream needs PA2 capturing the idle BK4829's mic codec alongside
+/// DAC1; the data generators keep their own path.
+#[cfg(all(feature = "tx", feature = "voice"))]
+#[inline(never)]
+async fn play_digi_voice(gen: ferrite_core::digitx::DigiGen) -> bool {
+    match gen {
+        ferrite_core::digitx::DigiGen::M17Voice(g) => {
+            clock::for_audio().await; // PWR-26.4
+            play_voice_tx(g).await;
+            true
+        }
+        other => play_digi(other).await,
+    }
 }
 
 /// TERM-33, TERM-34: the test signal out of DAC1 until [`TXTEST`] says stop (None); a new generator (Some) takes

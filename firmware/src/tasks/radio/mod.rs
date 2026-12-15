@@ -184,8 +184,10 @@ struct SlotRx {
     sq: u8,
     /// AM (Param::Mode 2): receive only (TX-20).
     am: bool,
-    /// Digital receive mode (Param::Mode 8 DMR, 9 M17): data route and decoder, voice PTT refused.
+    /// Digital receive mode (Param::Mode 8 DMR, 9 M17): data route and decoder; DMR voice PTT refused.
     digital: bool,
+    /// M17 (Param::Mode 9): with the `voice` feature, a voice key-up transmits M17 voice.
+    m17: bool,
     /// Tail elimination on receive (TONE-6, [`Param::Tail`] bit 0): with no receive tone, the 55 Hz tail mutes.
     rx_tail: bool,
     /// Busy lockout (TX-21) and a receive-only channel (CHAN-4): the Radio task refuses key-ups too (TX audit F11).
@@ -194,7 +196,7 @@ struct SlotRx {
 }
 
 impl SlotRx {
-    const DEFAULT: SlotRx = SlotRx { freq: DEFAULT, narrow: false, rx_tone: 0, clar: 0, sq: 3, am: false, digital: false, rx_tail: false, busy: false, rx_only: false };
+    const DEFAULT: SlotRx = SlotRx { freq: DEFAULT, narrow: false, rx_tone: 0, clar: 0, sq: 3, am: false, digital: false, m17: false, rx_tail: false, busy: false, rx_only: false };
 
     /// The slot's audio opens (WATCH-3): squelch `open` and its tone heard; a tone channel goes quiet when its tone
     /// stops (the tail's phase shift or turn-off code ends it, TONE-6); with no tone and receive tail on, the 55 Hz
@@ -618,6 +620,14 @@ struct Tx {
     /// TERM-34 `txtest suite` while it runs (`suite`).
     #[cfg(feature = "bench")]
     suite: Option<suite::SuiteRun>,
+    /// Voice branch: this key-up is M17 voice (data-like key-up with the voice
+    /// generator on DAC1 and the idle BK4829 microphone codec capturing).
+    #[cfg(feature = "voice")]
+    m17_voice: bool,
+    /// Voice branch: the idle BK4829 in microphone codec state and its REG_7D
+    /// before, put back at unkey.
+    #[cfg(feature = "voice")]
+    mic_codec: Option<(u8, u16)>,
 }
 
 /// DTMF-1: the dialled digit (0-15) of `len`, whether its tone is on, and when the next step is due (ms).
@@ -1122,6 +1132,10 @@ pub async fn task() {
             bk: None,
             #[cfg(feature = "bench")]
             suite: None,
+            #[cfg(feature = "voice")]
+            m17_voice: false,
+            #[cfg(feature = "voice")]
+            mic_codec: None,
         },
         #[cfg(feature = "tx")]
         xb: None,

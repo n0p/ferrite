@@ -80,6 +80,9 @@ fn ptt_on_digital_is_refused_with_a_toast() {
     t.app.set_region(Some(Region::Us), false);
     t.app.set.set_callsign(b"VA7FER");
     for mode in [DMR, M17] {
+        if cfg!(feature = "voice") && mode == M17 {
+            continue; // with the private `voice` feature M17 keys voice (test below)
+        }
         t.app.slots[0].ch = Some(digi_channel(mhz(445), mode));
         t.app.slots[0].vfo_mode = false;
         t.cmds();
@@ -96,4 +99,57 @@ fn ptt_on_digital_is_refused_with_a_toast() {
     // Auto transmissions are refused too (the same refusal's words).
     assert!(!crate::screens::transmit::auto_tx(&mut t.app, 0, b"Beacon"));
     assert_eq!(t.app.toast.expect("a toast").body.as_bytes(), b"no digital voice");
+}
+
+/// Voice branch: an M17 channel (or VFO) with `voice` keys a voice PTT: the
+/// UI sends the source/destination addresses (DigiCfg), the TX plan and the
+/// key-up, then on PTT release the unkey; DMR still refuses.
+#[cfg(feature = "voice")]
+#[test]
+fn m17_voice_ptt_keys_and_unkeys() {
+    let mut t = T::new();
+    t.app.radio.tx_built = true;
+    t.app.set_region(Some(Region::Us), false);
+    t.app.set.set_callsign(b"VA7FER");
+    t.app.set.m17_dst = {
+        let mut x = crate::settings::Text::EMPTY;
+        for &c in b"VE7ABC" {
+            x.push(c);
+        }
+        x
+    };
+    // M17 VFO (and the same test covers a channel via the slot config).
+    t.app.slots[0].vfo_mode = true;
+    t.app.slots[0].cfg.mode = M17;
+    t.cmds();
+    assert_eq!(tx_block(&t.app, 0), None, "M17 voice may key");
+    assert_eq!(power_name(&t.app, 0), "LOW");
+    let s = store();
+    t.app.key_down(Key::PTT, t.t, &s);
+    let cmds = t.cmds();
+    let src = ferrite_core::digitx::m17_address("VA7FER").unwrap();
+    let dst = ferrite_core::digitx::m17_address("VE7ABC").unwrap();
+    let cfg = |what: u8| cmds.iter().find_map(|c| match c {
+        RadioCmd::DigiCfg(x) if x.what == what => Some(x.value()),
+        _ => None,
+    });
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::M17_SRC), Some(ferrite_core::digitx::addr_value(&src)));
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::M17_DST), Some(ferrite_core::digitx::addr_value(&dst)));
+    assert!(cmds.iter().any(|c| matches!(c, RadioCmd::TxPlan { .. })));
+    assert!(cmds.contains(&RadioCmd::Transmit { slot: 0, on: true }), "the key-up is sent");
+    assert_eq!(t.app.radio.keyed, Some(0));
+    // On release the UI asks for the unkey (the Radio task closes with EOS and unkeys).
+    t.t += 200;
+    t.app.key_up(Key::PTT, t.t, &s);
+    let cmds = t.cmds();
+    assert!(cmds.contains(&RadioCmd::Transmit { slot: 0, on: false }), "the release is sent");
+
+    // DMR on the same slot still refuses voice PTT.
+    t.app.slots[0].cfg.mode = DMR;
+    t.cmds();
+    assert_eq!(tx_block(&t.app, 0), Some(Refusal::DigitalRxOnly));
+    // An M17 channel (not just the VFO) keys voice too.
+    t.app.slots[0].ch = Some(digi_channel(mhz(445), M17));
+    t.app.slots[0].vfo_mode = false;
+    assert_eq!(tx_block(&t.app, 0), None);
 }

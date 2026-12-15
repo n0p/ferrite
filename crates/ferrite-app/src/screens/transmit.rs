@@ -154,6 +154,29 @@ pub fn dial(app: &mut App, slot: u8, keys: &[u8]) -> bool {
     true
 }
 
+/// Voice branch (`voice` feature): the M17 source and destination addresses
+/// for a voice key-up on `slot`: the radio's callsign as source and the M17
+/// destination setting (or `@ALL` when empty).  `None` when the slot is not
+/// M17, or an address is not encodable.
+#[cfg(feature = "voice")]
+fn m17_voice_addrs(app: &App, slot: u8) -> Option<([u8; 6], [u8; 6])> {
+    if slot >= SLOTS as u8 || app.tuned_cfg(slot).mode != crate::slot::M17 {
+        return None;
+    }
+    // Same convention as the SMS screen: the callsign as source, falling back
+    // to N0CALL when none is set or it is not an M17 address; the M17
+    // destination setting, or @ALL when empty or not an address.
+    let src = core::str::from_utf8(app.set.callsign.as_bytes())
+        .ok()
+        .and_then(ferrite_core::digitx::m17_address)
+        .unwrap_or_else(|| ferrite_core::digitx::m17_address("N0CALL").expect("N0CALL is an M17 address"));
+    let dst = core::str::from_utf8(app.set.m17_dst.as_bytes())
+        .ok()
+        .and_then(ferrite_core::digitx::m17_address)
+        .unwrap_or_else(|| ferrite_core::digitx::m17_address("@ALL").expect("@ALL is an M17 address"));
+    Some((src, dst))
+}
+
 /// Key up (after the checks): the Transmit screen over where it was.
 pub fn key(app: &mut App, slot: u8) {
     key_as(app, slot, false);
@@ -181,6 +204,19 @@ fn key_as(app: &mut App, slot: u8, confirmed: bool) {
     app.radio.refusals_at_key = app.radio.refusals_seen; // TX-50: only a refusal after this one ends it
     app.reconcile_mode(); // MODE-1: a mode that doesn't run keyed stops before the key-up (BCR-16, SCOPE-12)
     app.radio.t0 = app.now;
+    // Voice branch: an M17 voice key-up carries its addresses in the same
+    // DigiCfg chunks the SMS screen sends, before the plan and the key-up.
+    #[cfg(feature = "voice")]
+    if let Some((src, dst)) = m17_voice_addrs(app, slot) {
+        app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(
+            ferrite_core::msg::DigiCfg::M17_SRC,
+            ferrite_core::digitx::addr_value(&src),
+        )));
+        app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(
+            ferrite_core::msg::DigiCfg::M17_DST,
+            ferrite_core::digitx::addr_value(&dst),
+        )));
+    }
     let region = txplan::Region::ALL.iter().position(|&r| r == app.set.tx_region()).unwrap_or(0) as u8;
     app.out.push(RadioCmd::TxPlan { tx: tx_freq(app, slot), region, extend: app.set.extend_tx, confirmed });
     app.out.push(RadioCmd::Transmit { slot, on: true });
@@ -392,8 +428,20 @@ pub fn tx_block(app: &App, slot: u8) -> Option<Refusal> {
     if slot < SLOTS as u8 && app.tuned_cfg(slot).mode == crate::slot::WFM {
         return Some(Refusal::WfmRxOnly); // TX-20.6: says it's broadcast FM, not HF mode's "receive only here"
     }
-    // TX-20: DMR and M17 are digital receive modes (the BK4829's data route and 4FSK decoder): no digital voice.
+    // TX-20: DMR and M17 are digital modes (the BK4829's data route and 4FSK decoder). With the private `voice`
+    // feature an M17 channel/VFO keys M17 voice; DMR stays receive-only (no AMBE encoder).
     if slot < SLOTS as u8 && crate::slot::mode_digital(app.tuned_cfg(slot).mode) {
+        #[cfg(feature = "voice")]
+        {
+            if app.tuned_cfg(slot).mode == crate::slot::M17 {
+                if m17_voice_addrs(app, slot).is_none() {
+                    return Some(Refusal::NoCallsign);
+                }
+            } else {
+                return Some(Refusal::DigitalRxOnly);
+            }
+        }
+        #[cfg(not(feature = "voice"))]
         return Some(Refusal::DigitalRxOnly);
     }
     if let Err(r) = txplan::check(tx_freq(app, slot), app.set.tx_region(), app.set.extend_tx) {

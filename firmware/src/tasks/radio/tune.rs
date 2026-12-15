@@ -427,8 +427,8 @@ impl Radio {
         let Some(s) = self.slots.get_mut(slot as usize) else { return };
         match param {
             // NFM and NAM narrow, AM and NAM AM (VFO-4.2: NAM is AM through the narrow filter); DMR (8) and M17 (9)
-            // are the digital receive modes (no voice TX; the decoder task asks for their 4FSK decoder).
-            Param::Mode => (s.narrow, s.am, s.digital) = (value == 1 || value == 7, value == 2 || value == 7, value == 8 || value == 9),
+            // are the digital modes (data route and 4FSK decoder; M17 voice TX with the `voice` feature).
+            Param::Mode => (s.narrow, s.am, s.digital, s.m17) = (value == 1 || value == 7, value == 2 || value == 7, value == 8 || value == 9, value == 9),
             Param::Bandwidth => s.narrow = value == 1,
             Param::Squelch => {
                 // SQL-7.2: the new thresholds straight to the chip holding the slot, without a retune: the audio

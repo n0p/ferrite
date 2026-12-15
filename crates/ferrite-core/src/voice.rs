@@ -46,6 +46,8 @@ pub struct Pcm {
     enabled: bool,
     route: bool,
     ending: bool,
+    /// The ring holds captured microphone samples for M17 voice TX (half-duplex with RX playback).
+    mic: bool,
     dropped: u32,
 }
 
@@ -62,6 +64,7 @@ impl Pcm {
             enabled: true,
             route: false,
             ending: false,
+            mic: false,
             dropped: 0,
         }
     }
@@ -75,6 +78,67 @@ impl Pcm {
         self.phase = 0;
         self.route = false;
         self.ending = false;
+        self.mic = false;
+    }
+
+    /// Start capturing microphone samples into the ring (M17 voice TX): clears
+    /// any decoded RX audio and drops the route request.
+    pub fn start_mic(&mut self) {
+        self.clear();
+        self.enabled = true;
+        self.mic = true;
+    }
+
+    /// Stop microphone capture and drop buffered samples.
+    pub fn stop_mic(&mut self) {
+        if self.mic {
+            self.clear();
+        }
+    }
+
+    /// Push 8 kHz microphone samples into the ring (oldest dropped when full).
+    pub fn push_mic(&mut self, samples: &[i16]) {
+        if !self.enabled || !self.mic || samples.is_empty() {
+            return;
+        }
+        for &s in samples {
+            if self.len == RING {
+                self.rd = (self.rd + 1) % RING;
+                self.len -= 1;
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            let at = (self.rd + self.len) % RING;
+            self.ring[at] = s;
+            self.len += 1;
+        }
+    }
+
+    /// Samples captured for TX waiting in the ring.
+    pub fn mic_len(&self) -> usize {
+        if self.mic {
+            self.len
+        } else {
+            0
+        }
+    }
+
+    /// Pop up to `out.len()` captured microphone samples; returns how many.
+    pub fn pop_mic(&mut self, out: &mut [i16]) -> usize {
+        if !self.mic {
+            return 0;
+        }
+        let n = out.len().min(self.len);
+        for slot in out.iter_mut().take(n) {
+            *slot = self.ring[self.rd];
+            self.rd = (self.rd + 1) % RING;
+        }
+        self.len -= n;
+        n
+    }
+
+    /// Whether the ring is in microphone capture mode.
+    pub fn mic_mode(&self) -> bool {
+        self.mic
     }
 
     /// Enable or disable the path.  Disabling drops buffered audio and drops
@@ -95,7 +159,7 @@ impl Pcm {
     /// frame for voice+data).  Starts the route request and clears any EOS
     /// still draining.  A full ring drops its oldest samples for the newest.
     pub fn push(&mut self, samples: &[i16]) {
-        if !self.enabled || samples.is_empty() {
+        if !self.enabled || self.mic || samples.is_empty() {
             return;
         }
         self.route = true;
@@ -114,14 +178,14 @@ impl Pcm {
 
     /// The stream's EOS was heard: stop when the ring has drained.
     pub fn end(&mut self) {
-        if self.enabled && self.route {
+        if self.enabled && !self.mic && self.route {
             self.ending = true;
         }
     }
 
     /// Whether the route must be up now.
     pub fn route(&self) -> bool {
-        self.enabled && self.route
+        self.enabled && !self.mic && self.route
     }
 
     /// Whether EOS was heard and the ring is still draining.
@@ -151,7 +215,7 @@ impl Pcm {
     /// means the stream ended or is not active.  While streaming with an empty
     /// ring (underrun) the last sample is held and the route stays up.
     pub fn fill(&mut self, out: &mut [i16]) -> usize {
-        if !self.enabled || !self.route {
+        if !self.enabled || self.mic || !self.route {
             return 0;
         }
         let mut n = 0;
@@ -225,6 +289,144 @@ pub fn decode_payload(
         n += SAMPLES;
     }
     n
+}
+
+/// Microphone capture decimation: ADC1's PA2 samples at 48 kHz down to Codec 2's
+/// 8 kHz.  One low-pass tap per sixth ADC sample is enough: 41 taps, Kaiser
+/// beta 6, 3.7 kHz (flat to 2 kHz, -2.3 dB at 3 kHz, -60 dB at 6 kHz).
+#[cfg(feature = "voice")]
+const MIC_N_TAPS: usize = 41;
+/// Decimator taps (Q15, summing to 1): a named `static` so the DSP task reads it
+/// from the fast zero-wait flash.
+#[cfg(feature = "voice")]
+static MIC_TAPS: [i32; MIC_N_TAPS] = [
+    -2, 4, 20, 47, 77, 95, 77, 3, -134, -317, -500, -608, -554, -260, 316, 1157, 2181, 3247, 4183, 4825, 5054,
+    4825, 4183, 3247, 2181, 1157, 316, -260, -554, -608, -500, -317, -134, 3, 77, 95, 77, 47, 20, 4, -2,
+];
+/// 48 kHz ADC samples per 8 kHz microphone sample.
+#[cfg(feature = "voice")]
+pub const MIC_DECIM: usize = (DAC_HZ / RATE_HZ) as usize;
+
+/// The 48 kHz PA2 tap down to 8 kHz for the Codec 2 encoder: DC removal and a
+/// 3.7 kHz low-pass, one output every [`MIC_DECIM`] inputs.  The idle BK4829's
+/// microphone codec puts the microphone on PA2; its pre-emphasis is undone by
+/// the low-pass's low-frequency shape only partly (bench to confirm).
+#[cfg(feature = "voice")]
+pub struct MicDecim {
+    hist: [i16; MIC_N_TAPS],
+    at: u8,
+    phase: u8,
+    dc_q16: i32,
+    primed: bool,
+}
+
+#[cfg(feature = "voice")]
+impl MicDecim {
+    pub const fn new() -> Self {
+        MicDecim { hist: [0; MIC_N_TAPS], at: 0, phase: 0, dc_q16: 2048 << 16, primed: false }
+    }
+
+    /// One 12-bit ADC sample in; one 8 kHz signed sample out for every sixth.
+    #[inline]
+    pub fn push(&mut self, adc: u16, mut out: impl FnMut(i16)) {
+        let x = (adc as i32) << 16;
+        if !self.primed {
+            self.dc_q16 = x;
+            self.primed = true;
+        }
+        self.dc_q16 += (x - self.dc_q16) >> 11;
+        let s = ((x - self.dc_q16) >> 12).clamp(-32768, 32767) as i16;
+        self.hist[self.at as usize] = s;
+        self.at = if self.at as usize + 1 == MIC_N_TAPS { 0 } else { self.at + 1 };
+        self.phase += 1;
+        if self.phase as usize == MIC_DECIM {
+            self.phase = 0;
+            let mut acc = 0i32;
+            let mut j = self.at as usize;
+            for &t in MIC_TAPS.iter() {
+                acc += t * self.hist[j] as i32;
+                j = if j + 1 == MIC_N_TAPS { 0 } else { j + 1 };
+            }
+            out((acc >> 15).clamp(-32768, 32767) as i16);
+        }
+    }
+
+    /// A block of ADC counts; calls `out` for each 8 kHz sample (64 for 384).
+    pub fn block(&mut self, adc: &[u16], mut out: impl FnMut(i16)) {
+        for &a in adc {
+            self.push(a, &mut out);
+        }
+    }
+}
+
+#[cfg(feature = "voice")]
+impl Default for MicDecim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// M17 stream payload bytes after its sync burst (46).
+#[cfg(feature = "voice")]
+pub const M17_PAYLOAD_BYTES: usize = um17::PAYLOAD_BYTES;
+/// Bytes of the LSF with its CRC (30), the LICH's source.
+#[cfg(feature = "voice")]
+pub const M17_LSF_BYTES: usize = um17::lsf::BYTES;
+
+/// The M17 link set-up frame for a voice stream: stream mode, DATA TYPE voice,
+/// text META (empty), between `src` and `dst`.  `None` for the reserved zero
+/// address.
+#[cfg(feature = "voice")]
+pub fn voice_lsf(src: &[u8; 6], dst: &[u8; 6]) -> Option<um17::Lsf> {
+    if *src == [0; 6] || *dst == [0; 6] {
+        return None;
+    }
+    Some(um17::Lsf {
+        dst: *dst,
+        src: *src,
+        kind: um17::Type::stream(um17::lsf::DATA_TYPE_VOICE, um17::Meta::Text),
+        meta: [0; um17::lsf::META_BYTES],
+    })
+}
+
+/// The 30 bytes of the voice stream's LSF (with its CRC), which the LICH
+/// repeats six chunks at a time.
+#[cfg(feature = "voice")]
+pub fn voice_lsf_bytes(src: &[u8; 6], dst: &[u8; 6]) -> Option<[u8; um17::lsf::BYTES]> {
+    Some(voice_lsf(src, dst)?.to_bytes())
+}
+
+/// Encode one M17 voice stream frame: 16 bytes (two Codec 2 3200 frames) with
+/// frame number `number`, the EOS bit when `end`, and the LICH chunk of the
+/// LSF (`lsf_bytes`, index `number % 6`).  The returned 46 bytes are the
+/// randomized payload that follows the stream sync burst.
+#[cfg(feature = "voice")]
+pub fn encode_voice_payload(
+    lsf_bytes: &[u8; um17::lsf::BYTES],
+    number: u16,
+    end: bool,
+    voice: &[u8; 16],
+) -> Option<[u8; um17::PAYLOAD_BYTES]> {
+    let lich = um17::Lich::of(lsf_bytes, ((number & 0x7FFF) % um17::stream::CHUNKS as u16) as u8)?;
+    let frame = um17::StreamFrame { number: number & 0x7FFF, end, payload: *voice };
+    let mut out = [0u8; um17::PAYLOAD_BYTES];
+    frame.encode(&lich, &mut out);
+    Some(out)
+}
+
+/// Encode one M17 voice payload: 320 samples at 8 kHz as two Codec 2 3200
+/// frames, 16 bytes.
+#[cfg(feature = "voice")]
+pub fn encode_voice_samples(codec: &mut ucodec2::Codec2_3200, pcm: &[i16; PAYLOAD_SAMPLES]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..2 {
+        let mut frame = [0i16; SAMPLES];
+        frame.copy_from_slice(&pcm[i * SAMPLES..(i + 1) * SAMPLES]);
+        let mut bits = [0u8; BYTES];
+        codec.encode_into(&frame, &mut bits);
+        out[i * BYTES..(i + 1) * BYTES].copy_from_slice(&bits);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -397,5 +599,126 @@ mod tests {
         assert_eq!(got.len(), 2 * PAYLOAD_SAMPLES * 6, "two M17 frames at 48 kHz");
         assert!(got.iter().any(|&s| s != 0), "decoded samples came out");
         assert!(!pcm.route(), "EOS drained: route restored");
+    }
+
+    /// The microphone decimator gives one 8 kHz sample per six 48 kHz inputs
+    /// (64 from an 8 ms half) and removes a DC offset.
+    #[cfg(feature = "voice")]
+    #[test]
+    fn mic_decimator_takes_48k_to_8k() {
+        let mut d = MicDecim::new();
+        let mut out = Vec::new();
+        for _ in 0..384 {
+            d.push(2048, |x| out.push(x));
+        }
+        assert_eq!(out.len(), 64, "64 samples of 8 kHz per 384 of 48 kHz");
+        assert!(out.iter().all(|&x| x.abs() < 100), "DC removed: {:?}", &out[..8]);
+        let mut out = Vec::new();
+        for i in 0..384u32 {
+            let adc = (2048.0 + 600.0 * (core::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin()) as u16;
+            d.push(adc, |x| out.push(x));
+        }
+        assert_eq!(out.len(), 64);
+        assert!(out.iter().any(|&x| x.abs() > 1000), "a 1 kHz tone survives");
+    }
+
+    /// The PCM ring serves microphone capture for TX: push/pop at 8 kHz, full
+    /// ring drops the oldest, and RX playback ignores it meanwhile.
+    #[test]
+    fn pcm_mic_ring_capture_and_pop() {
+        let mut p = Pcm::new();
+        p.start_mic();
+        let mut ramp = [0i16; 320];
+        for (i, s) in ramp.iter_mut().enumerate() {
+            *s = i as i16;
+        }
+        p.push_mic(&ramp);
+        assert_eq!(p.mic_len(), 320);
+        let mut out = [0i16; 320];
+        assert_eq!(p.pop_mic(&mut out), 320);
+        assert_eq!(out, ramp);
+        assert_eq!(p.mic_len(), 0);
+        p.push(&ramp[..10]);
+        assert!(!p.route(), "RX push ignored in microphone mode");
+        let mut rx = [0i16; 16];
+        assert_eq!(p.fill(&mut rx), 0);
+        p.stop_mic();
+        assert!(!p.mic_mode());
+    }
+
+    /// M17 voice TX host loop: Codec 2 3200 encode -> stream frames with
+    /// LSF/LICH/FN/EOS -> streaming generator -> u4fsk demodulator -> M17
+    /// decoder -> `M17Frame.voice` recovers each 16-byte payload exactly.
+    #[cfg(feature = "voice")]
+    #[test]
+    fn m17_voice_tx_roundtrip_recovers_payloads() {
+        use crate::decoders::{Decoder, Found, M17Kind};
+        use crate::digitx::{M17VoiceGen, M17_EOT_SYMBOLS, M17_PREAMBLE_SYMBOLS};
+
+        let src = um17::address::encode("AB1CD").unwrap();
+        let dst = um17::address::encode("@ALL").unwrap();
+        let lsf_bytes = voice_lsf_bytes(&src, &dst).expect("LSF bytes");
+        let mut enc = ucodec2::Codec2_3200::new();
+
+        // Three M17 stream frames: two 40 ms voice frames and the EOS frame.
+        let mut payloads = [[0u8; 16]; 3];
+        let mut pcm = [0i16; PAYLOAD_SAMPLES];
+        for (f, payload) in payloads.iter_mut().enumerate() {
+            for (i, s) in pcm.iter_mut().enumerate() {
+                let t = (f * PAYLOAD_SAMPLES + i) as f64;
+                let hz = if f == 2 { 700.0 } else { 1000.0 };
+                *s = (7000.0 * (core::f64::consts::TAU * hz * t / 8000.0).sin()) as i16;
+            }
+            *payload = encode_voice_samples(&mut enc, &pcm);
+        }
+        let ends = [false, false, true];
+        let mut g = M17VoiceGen::new(&src, &dst).expect("generator");
+        for i in 0..3 {
+            let p = encode_voice_payload(&lsf_bytes, i as u16, ends[i], &payloads[i]).expect("stream frame");
+            assert!(g.push_payload(&p, ends[i]), "room for frame {i}");
+        }
+        let mut audio = Vec::new();
+        while let Some(s) = g.next_sample() {
+            audio.push(s);
+        }
+        // Preamble + LSF + 3 stream frames + EoT, ten 48 kHz samples per symbol,
+        // plus the modulator's 4-symbol flush tail.
+        let want_symbols = M17_PREAMBLE_SYMBOLS + 4 * 192 + M17_EOT_SYMBOLS;
+        assert_eq!(audio.len(), want_symbols * 10 + 40);
+        assert!(audio.iter().any(|&x| x.abs() > 3_000), "calibrated amplitude");
+
+        // The DAC-to-air chain inverts; the decoder slot runs at 24 kHz.
+        let mut air: Vec<i16> = audio.iter().step_by(2).map(|&x| x.saturating_neg()).collect();
+        air.extend(core::iter::repeat(0i16).take(192 * 2));
+        let mut d = Decoder::m17();
+        let mut lsfs = 0;
+        let mut seen: Vec<(u16, bool, [u8; 16])> = Vec::new();
+        for block in air.chunks(192) {
+            d.push(block, |f| {
+                if let Found::M17(m) = f {
+                    match m.kind {
+                        M17Kind::Lsf => {
+                            lsfs += 1;
+                            assert!(m.stream, "stream mode LSF");
+                            assert_eq!(m.data_type, um17::lsf::DATA_TYPE_VOICE);
+                            assert_eq!(m.src.as_str(), "AB1CD");
+                            assert_eq!(m.dst.as_str(), "@ALL");
+                        }
+                        M17Kind::Stream => {
+                            let p = m.voice.expect("voice payload");
+                            seen.push((m.number, m.end, p));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        assert_eq!(lsfs, 1, "one LSF frame");
+        assert_eq!(seen.len(), 3, "three stream frames");
+        for (i, (num, end, p)) in seen.iter().enumerate() {
+            assert_eq!(*num, i as u16, "frame number");
+            assert_eq!(*end, ends[i], "EOS bit");
+            assert_eq!(p, &payloads[i], "payload {i} recovered");
+        }
     }
 }
