@@ -73,7 +73,12 @@ pub enum Heard {
 }
 
 /// Frames heard, to the UI task's APRS task: two deep (a second waits while the first is read; 672 B).
-pub static APRS_RX: Channel<M, Heard, 2> = Channel::new();
+/// Voice branch: one slot under `voice` (saves about one frame buffer).
+#[cfg(not(feature = "voice"))]
+const APRS_RX_DEPTH: usize = 2;
+#[cfg(feature = "voice")]
+const APRS_RX_DEPTH: usize = 1;
+pub static APRS_RX: Channel<M, Heard, APRS_RX_DEPTH> = Channel::new();
 /// A frame to send on the transmission the UI task just keyed, and its "sent" (true) or "not sent" (false).
 pub static AFSK_TX: Signal<M, Burst> = Signal::new();
 pub static AFSK_DONE: Signal<M, bool> = Signal::new();
@@ -90,9 +95,14 @@ pub static DIGI_DONE: Signal<M, bool> = Signal::new();
 /// One capture half, ms (the blocks [`audio::ADC_HALF`] marks: 8 ms, decision 358).
 const HALF_MS: u32 = BLOCK_IN as u32 * 1_000 / ferrite_core::audio::ADC_HZ;
 /// SSTV-2: received rows for the UI task, a ring of four (it takes each within a few ms; rows come 75 ms apart at
-/// the soonest), and the events naming them (`ferrite_core::sstv::Event`).
-pub static SSTV_ROWS: embassy_sync::blocking_mutex::Mutex<M, RefCell<[[u16; ferrite_core::sstv::WIDTH]; 4]>> =
-    embassy_sync::blocking_mutex::Mutex::new(RefCell::new([[0; ferrite_core::sstv::WIDTH]; 4]));
+/// the soonest), and the events naming them (`ferrite_core::sstv::Event`). Voice branch: one row under `voice`
+/// (saves 1,920 B of static RAM; a slow UI pass may overwrite an unread row).
+#[cfg(not(feature = "voice"))]
+pub const SSTV_RING: usize = 4;
+#[cfg(feature = "voice")]
+pub const SSTV_RING: usize = 1;
+pub static SSTV_ROWS: embassy_sync::blocking_mutex::Mutex<M, RefCell<[[u16; ferrite_core::sstv::WIDTH]; SSTV_RING]>> =
+    embassy_sync::blocking_mutex::Mutex::new(RefCell::new([[0; ferrite_core::sstv::WIDTH]; SSTV_RING]));
 pub static SSTV_EV: Channel<M, ferrite_core::sstv::Event, 8> = Channel::new();
 /// SSTV-5: a picture to send on the transmission the UI task just keyed; stop it (SSTV-5.4); its end (true: all of
 /// it); and the frame being sent.
@@ -108,9 +118,18 @@ pub struct AcarsFrame {
 }
 
 /// ACARS-11: frames heard, to the UI task: two deep (476 B; bursts come a few seconds apart at the most).
-pub static ACARS_RX: Channel<M, AcarsFrame, 2> = Channel::new();
+/// Voice branch: one slot each under `voice` (saves one frame/page buffer per queue).
+#[cfg(not(feature = "voice"))]
+const ACARS_RX_DEPTH: usize = 2;
+#[cfg(feature = "voice")]
+const ACARS_RX_DEPTH: usize = 1;
+pub static ACARS_RX: Channel<M, AcarsFrame, ACARS_RX_DEPTH> = Channel::new();
 /// Pages heard, to the UI task (DEC-7): two deep, 144 B.
-pub static PAGES: Channel<M, Page, 2> = Channel::new();
+#[cfg(not(feature = "voice"))]
+const PAGES_DEPTH: usize = 2;
+#[cfg(feature = "voice")]
+const PAGES_DEPTH: usize = 1;
+pub static PAGES: Channel<M, Page, PAGES_DEPTH> = Channel::new();
 /// LINK-13.4: blocks made; dropped (the queue below full: the cable's ring had no room for 128 ms); and the times
 /// a block waited (the ring full, or a thread-mode writer mid-frame). The readback's `audio` line.
 pub static AUDIO_MADE: AtomicU32 = AtomicU32::new(0);
@@ -373,7 +392,11 @@ pub static DATA_RX: AtomicBool = AtomicBool::new(false);
 /// M17-1, DMR-1: what the 4FSK decoders last found, to the Radio task (four deep: a burst every 30 ms at the
 /// most, and the Radio task drains them each pass). The findings' types are `Msg`'s, so the logic and the
 /// simulator can use them without an executor.
-pub static DIGI_RX: Channel<M, ferrite_core::msg::DigiFound, 4> = Channel::new();
+#[cfg(not(feature = "voice"))]
+const DIGI_RX_DEPTH: usize = 4;
+#[cfg(feature = "voice")]
+const DIGI_RX_DEPTH: usize = 1;
+pub static DIGI_RX: Channel<M, ferrite_core::msg::DigiFound, DIGI_RX_DEPTH> = Channel::new();
 /// M17-1, DMR-1: the parts of a short message the SMS screen wrote, from the UI task to the Radio task, which
 /// puts it in its ring as pending (no transmission exists yet). Eight parts hold one message and a half; the UI
 /// task sends one message's parts in the pass it takes OK.
@@ -507,7 +530,7 @@ fn sstv_found(f: Found) {
         Found::SstvStart(vis) => Event::Start(vis),
         Found::SstvEnd(whole) => Event::End(whole),
         Found::SstvLine(y, px) => {
-            let i = NEXT.fetch_add(1, Relaxed) % 4;
+            let i = NEXT.fetch_add(1, Relaxed) % SSTV_RING as u32;
             SSTV_ROWS.lock(|r| r.borrow_mut()[i as usize] = *px);
             Event::Line(y, i as u8)
         }

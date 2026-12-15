@@ -11,12 +11,14 @@ use ferrite_store::sats::StoreSats;
 #[allow(clippy::mut_from_ref)]
 pub fn data(store: &'static Store) -> &'static mut dyn SatData {
     let sats = StoreSats(store);
-    #[cfg(feature = "sat-predict")]
+    // Voice branch: no on-device SGP4 prediction under `voice`; the smaller
+    // Tracks state saves 1.6 KB of static RAM for the codec.
+    #[cfg(all(feature = "sat-predict", not(feature = "voice")))]
     {
         use ferrite_core::sat::data::Live;
         cortex_m::singleton!(: Live<StoreSats<'static, crate::store::Chip, ferrite_app::radio_data::RadioData>> = Live::new(sats)).unwrap()
     }
-    #[cfg(not(feature = "sat-predict"))]
+    #[cfg(any(not(feature = "sat-predict"), feature = "voice"))]
     {
         use ferrite_core::sat::track::{NoTracks, Tracks};
         cortex_m::singleton!(: Tracks<StoreSats<'static, crate::store::Chip, ferrite_app::radio_data::RadioData>, NoTracks> = Tracks::new(sats, NoTracks)).unwrap()

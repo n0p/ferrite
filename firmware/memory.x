@@ -120,6 +120,31 @@ SECTIONS
     /* Voice codec's math tables (Rust libm crate; voice feature only): cold
      * enough for the slow flash, like the rest of libm. */
     *(.rodata.*4libm*);
+    /* Codec 2 C tables (voice feature only): FFT twiddles and super-twiddles
+     * (6,144 B), LSP codebooks and the NLP FIR (1,456 + 192 B).  Read once
+     * per 20 ms codec frame, not per sample; slow flash wait states cost a
+     * fraction of the frame (as with libm).  The patterns match nothing in
+     * a build without `voice`, so the layout there is unchanged. */
+    *(.rodata.kiss_fft_256_fwd_tw);
+    *(.rodata.kiss_fft_256_inv_tw);
+    *(.rodata.kiss_fftr_512_fwd_super);
+    *(.rodata.kiss_fftr_512_inv_super);
+    *(.rodata.kiss_fft_state_256_fwd);
+    *(.rodata.kiss_fft_state_256_inv);
+    *(.rodata.factors_256);
+    *(.rodata.codes0);
+    *(.rodata.codes1);
+    *(.rodata.codes2);
+    *(.rodata.codes3);
+    *(.rodata.codes4);
+    *(.rodata.codes5);
+    *(.rodata.codes6);
+    *(.rodata.codes7);
+    *(.rodata.codes8);
+    *(.rodata.codes9);
+    *(.rodata.lsp_cbd);
+    *(.rodata.nlp_fir);
+    *(.rodata.ge_coeff);
     . = ALIGN(4);
     __eslow_rodata = .;
   } > FLASH

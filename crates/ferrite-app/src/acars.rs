@@ -15,8 +15,16 @@ use ferrite_core::freq::Freq10;
 /// Messages kept (newest first) and the bytes of text they share, the two messages being joined's text too
 /// (ACARS-2.4): one joined message of eight blocks ([`ferrite_core::acars::JOIN_MAX`], 1760 characters) with a few
 /// others. About 3.2 KB of RAM, no more than when two blocks were the most joined (the `log_ram` test).
+/// Voice branch: 4 messages and the 1,760-byte minimum pool (one full joined
+/// message, ACARS-2.4) under `voice`, saving about 1.1 KB of static RAM.
+#[cfg(not(feature = "voice"))]
 pub const KEEP: usize = 16;
+#[cfg(not(feature = "voice"))]
 pub const POOL: usize = 2400;
+#[cfg(feature = "voice")]
+pub const KEEP: usize = 4;
+#[cfg(feature = "voice")]
+pub const POOL: usize = ferrite_core::acars::JOIN_MAX;
 pub type AcarsLog = Log<KEEP, POOL>;
 
 /// ACARS-3: the frequencies ◀▶ step through (10 Hz units), the first the default: 131.550 worldwide, then North

@@ -69,8 +69,11 @@ pub const SAVE_CHECK_MS: u32 = 500;
 pub const WX_FIRST: u16 = 990;
 
 /// Writes waiting for the store writer: 8 (decision 287; 16 took 1 KB more for a 1,000-channel overwrite of 22 s
-/// instead of 34 s).
+/// instead of 34 s). Voice branch: 2 jobs under `voice` (saves 912 B of static RAM for the codec state).
+#[cfg(not(feature = "voice"))]
 const QUEUE: usize = 8;
+#[cfg(feature = "voice")]
+const QUEUE: usize = 2;
 const _: () = assert!(QUEUE <= 8); // take_merges' mask is a u8
 
 /// What [`FlashStore::mount`] found.
@@ -140,8 +143,12 @@ pub enum Job {
 /// SSTV-4: received rows waiting to be written. Robot 36, the fastest mode, gives its rows in pairs every 300 ms,
 /// and the UI task hands over every row the DSP task holds (its `SSTV_ROWS`, four) in one turn. Four rows keep
 /// every row through a settings save that erases at the datasheet's slowest (300 ms Zbit, 400 ms Winbond); two or
-/// three lose one there (ferrite#521, `tests/sstv_rows.rs`).
+/// three lose one there (ferrite#521, `tests/sstv_rows.rs`). Voice branch: one row under `voice` (saves 1,920 B
+/// of static RAM; a row can be dropped if the writer is busy).
+#[cfg(not(feature = "voice"))]
 const PIC_RING: usize = 4;
+#[cfg(feature = "voice")]
+const PIC_RING: usize = 1;
 
 /// The APRS record: the settings (4), the quick messages (each a length, 0xFF for the factory text, and 67
 /// bytes), then the settings added later (path, digipeater, beacon after voice with telemetry as its bit 1

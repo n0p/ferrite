@@ -16,8 +16,11 @@ use core::cell::RefCell;
 use ferrite_ui::text::Buf;
 
 /// The ring's bytes: 128 beacons (8 bytes each), 68 short messages (15 bytes for "6" to TEST), about 32 of 30
-/// characters.
+/// characters. Voice branch: 128 bytes under `voice` (saves 896 B of static RAM).
+#[cfg(not(feature = "voice"))]
 pub const TRAFFIC_BYTES: usize = 1024;
+#[cfg(feature = "voice")]
+pub const TRAFFIC_BYTES: usize = 128;
 /// The time's unit: a u16 of them covers 72 hours.
 pub const UNIT_S: u32 = 4;
 /// Records older than this many units go (before the u16 wraps and they look new again): about 68 hours.

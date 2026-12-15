@@ -50,8 +50,11 @@ pub fn kiss_txdelay(asked: u8) -> u8 {
 }
 
 /// KISS-14 (decision 516): the bytes [`KissQueue`] holds, frames and their 3-byte headers: three of the longest
-/// frames, or about ten APRS packets.
+/// frames, or about ten APRS packets. Voice branch: 256 bytes under `voice` (saves 768 B of static RAM).
+#[cfg(not(feature = "voice"))]
 pub const KISS_QUEUE: usize = 1024;
+#[cfg(feature = "voice")]
+pub const KISS_QUEUE: usize = 256;
 
 /// KISS-14 (decision 516): the client's frames waiting to go, in order, each with the TX delay it was sent with
 /// (KISS-2). A client sends several frames at once (an AX.25 connection's window, a message and a position);

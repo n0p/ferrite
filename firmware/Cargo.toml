@@ -56,7 +56,7 @@ clock-240 = []
 # Private experimental voice branch: links the Codec 2 3200 crate (ucodec2,
 # LGPL-2.1, private use only) into the firmware.  Not enabled by default or by
 # tx/tx-bench; the M17 audio path is not wired yet (firmware/src/voice.rs).
-voice = ["dep:ucodec2"]
+voice = ["dep:ucodec2", "ferrite-app/voice", "ferrite-store/voice"]
 
 [dependencies]
 ferrite-core.workspace = true

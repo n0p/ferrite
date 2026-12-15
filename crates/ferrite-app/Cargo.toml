@@ -20,6 +20,9 @@ bench-extra = ["bench", "ferrite-core/bench-extra"]
 # them out: `CMD` answers "not in this build", Console uses the records (caps2 RADIO), and the cable has no
 # terminal (the VT100 pages went Dec 10, 2026), only a line pointing to Console.
 line-cmds = []
+# Private experimental voice branch: shrinks RAM-only non-voice buffers and queues
+# so the Codec 2 state fits with the stack budgets (firmware/Cargo.toml `voice`).
+voice = []
 
 [dependencies]
 ufmt.workspace = true
