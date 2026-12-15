@@ -1361,6 +1361,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "uambe"
+version = "0.1.0"
+dependencies = [
+ "udmr",
+ "umbelib",
+]
+
+[[package]]
 name = "uaprs"
 version = "0.1.0"
 dependencies = [

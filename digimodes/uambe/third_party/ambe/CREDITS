@@ -1,0 +1,19 @@
+dmr-vocoder — an AMBE+2 (DMR, 3600x2450) compatible vocoder
+===========================================================
+
+Upstream: https://github.com/va3bpf/dmr-vocoder
+Branch:   develop (clone 1b93128)
+Author:   Copyright (C) 2026 Junqiang Shi, VA3BPF / BG8AM
+
+The files in this directory are copied from upstream `c/ambe/` (plus the
+upstream `LICENSE`).  `uambe.c` is a local wrapper that only reports
+`sizeof(ambe_encoder)` to Rust; the vocoder C sources are unmodified.
+
+Licence: BSD-style licence, clause 4 (see LICENSE): use for commercial
+purposes is strictly forbidden without the written permission of the
+copyright holder.  The decoder and tables derive from mbelib (ISC), whose
+notice is also in LICENSE.  AMBE+2 is DVSI's patented technology; no patent
+rights are granted.
+
+Ferrite's `voice-priv` branch is a private, experimental, non-distributed
+firmware use of this code.

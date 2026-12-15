@@ -1,0 +1,23 @@
+[package]
+name = "uambe"
+version = "0.1.0"
+edition.workspace = true
+# Vendors dmr-vocoder's AMBE+2 encoder (BSD-3 clause 4, private use only,
+# see README.md and third_party/ambe/LICENSE).
+license-file = "third_party/ambe/LICENSE"
+readme = "README.md"
+repository.workspace = true
+description = "Fixed-point AMBE+2 (DMR 3600x2450) encoder for the RT-950 Pro firmware: no_std wrapper with caller-owned state."
+keywords = ["ham-radio", "no-std", "embedded", "ambe"]
+categories = ["embedded", "no-std"]
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dev-dependencies]
+udmr = { path = "../udmr" }
+umbelib = { path = "../umbelib" }
+
+[lints]
+workspace = true
