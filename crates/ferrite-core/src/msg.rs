@@ -378,6 +378,9 @@ pub enum DspCmd {
     /// ACARS-11: the ACARS screen is open and the Radio task tuned for it: the decoder slot is the ACARS
     /// receiver's, the capture runs (the other decoders wait).
     Acars(bool),
+    /// Voice branch: the active M17 slot's squelch opened or closed; closed stops M17 voice playback and the
+    /// DAC1-to-speaker route at once.
+    VoiceSquelch(bool),
 }
 
 /// PWR-26.9: how long the AFSK capture runs on after the APRS slot's squelch closes (the frame's last flags).
@@ -1793,6 +1796,8 @@ mod tests {
             lich: 0,
             confidence: 200,
             sms: crate::decoders::SmsText::NONE,
+            #[cfg(any(feature = "voice", test))]
+            voice: None,
         };
         assert!(SmsEntry::of_m17(&f, 1).is_none(), "no text, no entry");
         f.src = crate::decoders::Callsign::of(&um17::address::encode("VE7XYZ").unwrap());
@@ -1925,6 +1930,8 @@ mod tests {
             lich: 2,
             confidence: 180,
             sms: crate::decoders::SmsText::of(b"QSL de VE7XYZ"),
+            #[cfg(any(feature = "voice", test))]
+            voice: None,
         };
         d.found(&DigiFound::M17(f), 12);
         let l = &d.m17;

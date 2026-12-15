@@ -54,9 +54,11 @@ clock-192 = []
 clock-240 = []
 
 # Private experimental voice branch: links the Codec 2 3200 crate (ucodec2,
-# LGPL-2.1, private use only) into the firmware.  Not enabled by default or by
-# tx/tx-bench; the M17 audio path is not wired yet (firmware/src/voice.rs).
-voice = ["dep:ucodec2", "ferrite-app/voice", "ferrite-store/voice"]
+# LGPL-2.1, private use only) into the firmware and wires M17 voice receive:
+# the decoder's voice payloads are decoded in a thread-mode task into an 8 kHz
+# PCM ring, which the DSP task plays out of DAC1 (firmware/src/voice.rs).  Not
+# enabled by default or by tx/tx-bench.
+voice = ["dep:ucodec2", "ferrite-core/voice", "ferrite-app/voice", "ferrite-store/voice"]
 
 [dependencies]
 ferrite-core.workspace = true

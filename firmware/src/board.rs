@@ -40,6 +40,8 @@ pub const PC9_AUDIO: Pin = pin(GPIOC, 9);
 /// PC15: stock's debounced, active-low accessory / mute detect (`analysis/pin_audit.md`; docs/hardware.md 6.8): a
 /// speaker mic in the side connector grounds it. The input task debounces it (`ferrite_core::acc`, SND-12).
 pub const ACC_DET: Pin = pin(GPIOC, 15); // (L: connector pin 3)
+/// PE9: audio destination select (low the internal speaker, high the Bluetooth module; to confirm on the bench).
+pub const SPEAKER_BT: Pin = pin(GPIOE, 9);
 /// PE1: stock's audio route switch, high while the speaker mic is connected (PC15 low): the speaker and mic to the
 /// side connector, the internal ones off (SND-10). Only the Radio task drives it; low in the safe state.
 pub const ACC_ROUTE: Pin = pin(GPIOE, 1); // (L: role from stock's code, to confirm on the bench)
@@ -101,7 +103,7 @@ static SAFE_LOW: [Pin; 9] = [
     RELAY,
     SI_IN[0],
     SI_IN[1],
-    pin(GPIOE, 9),
+    SPEAKER_BT,
     pin(GPIOC, 12),
     pin(GPIOC, 9),
     ACC_ROUTE,

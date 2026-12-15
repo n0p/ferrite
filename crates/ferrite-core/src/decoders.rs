@@ -232,6 +232,11 @@ pub struct M17Frame {
     pub confidence: u8,
     /// A text message the frame carried: a packet's whole SMS, or the LSF META's blocks once all of them are in.
     pub sms: SmsText,
+    /// Voice branch: a stream frame's 16-byte payload when its LSF said DATA TYPE voice or voice+data and the
+    /// stream is not encrypted, for the voice path to decode (Codec 2 3200).  `None` for every other frame and
+    /// every build without `voice`.
+    #[cfg(any(feature = "voice", test))]
+    pub voice: Option<[u8; um17::stream::DATA_BYTES]>,
 }
 
 /// The finding before any field is known.
@@ -248,6 +253,8 @@ const NO_M17: M17Frame = M17Frame {
     lich: 0,
     confidence: 0,
     sms: SmsText::NONE,
+    #[cfg(any(feature = "voice", test))]
+    voice: None,
 };
 
 /// What a DMR burst carried.
@@ -601,6 +608,17 @@ impl M17Layer {
                     f.end = s.end;
                     f.lich = lich.count;
                     self.chunk(&lich, &mut f);
+                    // Voice branch: the 16-byte payload of a voice (or voice+data) stream frame, after the LICH
+                    // had its chance to complete a late listener's LSF (that is where data_type comes from).
+                    #[cfg(any(feature = "voice", test))]
+                    {
+                        if f.stream
+                            && !f.encrypted
+                            && matches!(f.data_type, um17::lsf::DATA_TYPE_VOICE | um17::lsf::DATA_TYPE_VOICE_DATA)
+                        {
+                            f.voice = Some(s.payload);
+                        }
+                    }
                     self.frames += 1;
                     found(Found::M17(&f));
                     true

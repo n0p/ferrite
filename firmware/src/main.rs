@@ -250,6 +250,8 @@ fn main() -> ! {
     // SAFETY: start-up is done; interrupts may run from here.
     unsafe { cortex_m::interrupt::enable() };
     run_thread_executor(|s| {
+        #[cfg(feature = "voice")]
+        s.spawn(voice::task().unwrap());
         s.spawn(tasks::ui::task().unwrap());
         s.spawn(ticker().unwrap());
         s.spawn(tasks::link::task().unwrap());

@@ -146,6 +146,13 @@ static SPEAKER_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// Speaker amplifier and the shared audio stage (both roles likely, from stock).
 #[inline(never)]
 fn speaker(on: bool) {
+    // Voice branch: M17 voice playback owns the audio route (DAC1 through PC12 low, amp on) until its EOS or
+    // the squelch closes; the DSP task restores it, and the next pass takes the amp back from there.
+    #[cfg(feature = "voice")]
+    if crate::voice::route_active() {
+        SPEAKER_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     SPEAKER_ON.store(on, core::sync::atomic::Ordering::Relaxed);
     pb8(on);
     AMP_EN[1].write(on);
@@ -241,6 +248,9 @@ struct Radio {
     aprs_sq: [ferrite_core::aprssq::AprsSq; 2],
     /// PWR-26.9: the APRS slot's squelch as the DSP task last heard it ([`DspCmd::Squelch`]).
     aprs_open_sent: bool,
+    /// Voice branch: the active M17 slot's squelch as the DSP task last heard it ([`DspCmd::VoiceSquelch`]).
+    #[cfg(feature = "voice")]
+    voice_open_sent: bool,
     /// APRS-21.2.1: the slots that deferred to the APRS slot in the last watch turn. A scan on one steps on:
     /// it has no chip of its own there, so it would wait for an answer forever (ferrite#487).
     deferred: u8,
@@ -977,6 +987,8 @@ pub async fn task() {
         soft_sq: [ferrite_core::softsq::SoftSq::DEFAULT; 2],
         aprs_sq: [ferrite_core::aprssq::AprsSq::NEW; 2],
         aprs_open_sent: false,
+        #[cfg(feature = "voice")]
+        voice_open_sent: false,
         deferred: 0,
         ssb_at: None,
         swap: 0,

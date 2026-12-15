@@ -13,7 +13,7 @@ default = ["std"]
 std = []
 # Private experimental voice branch: smaller store job queue and SSTV picture
 # row ring so the Codec 2 state fits in RAM (firmware/Cargo.toml `voice`).
-voice = []
+voice = ["ferrite-core/voice"]
 
 [dependencies]
 ferrite-core.workspace = true

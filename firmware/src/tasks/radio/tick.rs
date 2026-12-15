@@ -408,6 +408,30 @@ impl Radio {
         if aprs_open != self.aprs_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::Squelch(aprs_open)).is_ok() {
             self.aprs_open_sent = aprs_open;
         }
+        // Voice branch: the active M17 slot's squelch to the DSP task, whose voice playback stops and releases
+        // the audio route when it closes.
+        #[cfg(feature = "voice")]
+        {
+            let mut voice_open = false;
+            let s = self.active;
+            if (s as usize) < SLOTS && self.slots[s as usize].digital {
+                for n in 0..2u8 {
+                    if self.tuned[n as usize].is_some_and(|(ts, _)| ts == s) {
+                        let open = if self.monitor & 1 << s != 0 {
+                            true
+                        } else if listening == Some(n) {
+                            sq[n as usize]
+                        } else {
+                            self.kept() & 1 << s != 0 && self.chip(n).status().squelch_open
+                        };
+                        voice_open |= open;
+                    }
+                }
+            }
+            if voice_open != self.voice_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::VoiceSquelch(voice_open)).is_ok() {
+                self.voice_open_sent = voice_open;
+            }
+        }
         Heard { listening, sq, heard, toned, rise, scan_open }
     }
 
@@ -587,6 +611,10 @@ impl Radio {
         self.live.unread(read);
         if self.aprs_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::Squelch(false)).is_ok() {
             self.aprs_open_sent = false;
+        }
+        #[cfg(feature = "voice")]
+        if self.voice_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::VoiceSquelch(false)).is_ok() {
+            self.voice_open_sent = false;
         }
     }
 

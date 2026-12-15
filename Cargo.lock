@@ -433,6 +433,7 @@ dependencies = [
  "sgp4",
  "u4fsk",
  "uafsk",
+ "ucodec2",
  "udmr",
  "udsc",
  "udsp",

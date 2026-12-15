@@ -506,6 +506,12 @@ fn m17_found(f: &ferrite_core::decoders::M17Frame) {
     if !f.sms.is_empty() {
         MESSAGES.fetch_add(1, Relaxed);
     }
+    // Voice branch: a voice (or voice+data) stream payload goes to the voice task for Codec 2 decoding; the
+    // finding itself still goes to the Radio task for the M17 screen.
+    #[cfg(feature = "voice")]
+    if let Some(payload) = f.voice {
+        crate::voice::send(&payload, f.data_type == ferrite_core::voice::M17_DATA_TYPE_VOICE_DATA, f.end);
+    }
     // A full queue drops it: the screen then keeps the frame before, and the count above still says it came.
     let _ = DIGI_RX.try_send(ferrite_core::msg::DigiFound::M17(*f));
 }
@@ -544,6 +550,80 @@ fn sstv_found(f: Found) {
 #[cfg(feature = "bench")]
 pub static WORK_MAX_US: AtomicU32 = AtomicU32::new(0);
 
+/// Voice branch: fill one DAC half with 48 kHz samples from the M17 voice PCM ring (zeros when it has none).
+#[cfg(feature = "voice")]
+#[inline(never)]
+fn voice_fill_half(half: usize) {
+    let mut pcm = [0i16; BLOCK_DAC];
+    let n = crate::voice::fill(&mut pcm);
+    for (i, d) in audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC].iter().enumerate() {
+        let s = if i < n { pcm[i] } else { 0 };
+        d.store(to_dac(s), Relaxed);
+    }
+}
+
+/// Voice branch: one silent DAC half (mid-scale).
+#[cfg(feature = "voice")]
+#[inline(never)]
+fn voice_silence_half(half: usize) {
+    for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
+        d.store(to_dac(0), Relaxed);
+    }
+}
+
+/// Voice branch: start DAC1 for M17 voice receive when the PCM ring asks for the route: both halves prefilled,
+/// PC12 low and the audio network switched to DAC1 (amp on, unmuted, speaker).
+#[cfg(feature = "voice")]
+#[inline(never)]
+async fn voice_start(playing: &mut bool, tail: &mut u8) {
+    if *playing || !crate::voice::wanted() {
+        return;
+    }
+    voice_fill_half(0);
+    voice_fill_half(1);
+    clock::for_audio().await; // PWR-26.4 (the capture already keeps the audio speed up)
+    audio::DAC_HALF.reset();
+    audio::play_start_voice();
+    crate::voice::route_hw(true);
+    *playing = true;
+    *tail = 0;
+}
+
+/// Voice branch: stop playback, drop any buffered samples and put the audio route back on the BK4829s.
+#[cfg(feature = "voice")]
+#[inline(never)]
+fn voice_stop(playing: &mut bool) {
+    crate::voice::clear();
+    if *playing {
+        audio::play_stop();
+        *playing = false;
+    }
+    if crate::voice::route_active() {
+        crate::voice::route_hw(false);
+    }
+}
+
+/// Voice branch: one DAC half while M17 voice plays: refill from the PCM ring, or write the two silent tail
+/// halves once EOS drained the ring and then stop.
+#[cfg(feature = "voice")]
+#[inline(never)]
+fn voice_dac(playing: &mut bool, tail: &mut u8, half: usize) {
+    if !*playing {
+        return;
+    }
+    if *tail > 0 {
+        voice_silence_half(half);
+        *tail -= 1;
+        if *tail == 0 {
+            voice_stop(playing);
+        }
+        return;
+    }
+    voice_fill_half(half);
+    if !crate::voice::wanted() {
+        *tail = 2;
+    }
+}
 
 #[embassy_executor::task]
 pub async fn task() {
@@ -573,7 +653,12 @@ pub async fn task() {
     let mut sq_at: Option<embassy_time::Instant> = None;
     let mut heard = false; // APRS-56.4: the demodulator's carrier detect at the last block
     let mut since_cap: Option<u32> = None; // APRS-56.4: decoder samples since the capture began, until data is heard
+    // Voice branch: M17 voice playback on DAC1, its two silent tail halves, and the M17 slot's squelch open.
+    #[cfg(feature = "voice")]
+    let (mut voice_playing, mut voice_tail, mut voice_open) = (false, 0u8, false);
     loop {
+        #[cfg(feature = "voice")]
+        voice_start(&mut voice_playing, &mut voice_tail).await;
         // TERM-33's signal only in a `tx` bench build: the others never wait on it, nor carry its generators.
         #[cfg(all(feature = "tx", feature = "bench"))]
         let test = TXTEST.wait();
@@ -581,13 +666,25 @@ pub async fn task() {
         let test = core::future::pending::<Option<core::convert::Infallible>>();
         // APRS-56.7: while capturing, a half or, after CAPTURE_DEAD_MS without one, None (the capture is dead)
         let half = async {
-            if !capturing {
-                return Some(audio::ADC_HALF.wait().await);
+            let adc = async {
+                if !capturing {
+                    return Some(audio::ADC_HALF.wait().await);
+                }
+                match select(audio::ADC_HALF.wait(), embassy_time::Timer::after_millis(CAPTURE_DEAD_MS)).await {
+                    Either::First(h) => Some(h),
+                    Either::Second(()) => None,
+                }
+            };
+            // Voice branch: while M17 voice plays, a DAC half is an event too (bit 7 marks it); the ADC capture
+            // and the decoder keep running on their 8 ms halves alongside.
+            #[cfg(feature = "voice")]
+            if voice_playing {
+                return match select(adc, audio::DAC_HALF.wait()).await {
+                    Either::First(h) => h,
+                    Either::Second(h) => Some(h | 0x80),
+                };
             }
-            match select(audio::ADC_HALF.wait(), embassy_time::Timer::after_millis(CAPTURE_DEAD_MS)).await {
-                Either::First(h) => Some(h),
-                Either::Second(()) => None,
-            }
+            adc.await
         };
         let digi_tx = async {
             #[cfg(feature = "tx")]
@@ -601,11 +698,18 @@ pub async fn task() {
         };
         match select4(DSP.receive(), half, select3(AFSK_TX.wait(), SSTV_TX.wait(), digi_tx), test).await {
             Either4::First(DspCmd::SstvForce(vis)) => slot.sstv_force(vis, sstv_found),
-            Either4::First(cmd @ (DspCmd::Decoder(_) | DspCmd::Audio(_) | DspCmd::Meter(_) | DspCmd::Squelch(_) | DspCmd::Sstv(_) | DspCmd::Acars(_))) => {
+            Either4::First(cmd @ (DspCmd::Decoder(_) | DspCmd::Audio(_) | DspCmd::Meter(_) | DspCmd::Squelch(_) | DspCmd::Sstv(_) | DspCmd::Acars(_) | DspCmd::VoiceSquelch(_))) => {
                 match cmd {
                     DspCmd::Sstv(on) => sstv = on,
                     DspCmd::Acars(on) => acars = on,
                     DspCmd::Decoder(k) => aprs = k,
+                    DspCmd::VoiceSquelch(open) => {
+                        let _ = open;
+                        #[cfg(feature = "voice")]
+                        {
+                            voice_open = open;
+                        }
+                    }
                     DspCmd::Audio(mode) => {
                         if mode != listen {
                             stream.set(mode);
@@ -648,6 +752,16 @@ pub async fn task() {
                 // M17-1, DMR-1: a 4FSK decoder has the slot, so the Radio task's receive tick opens the data route
                 // on the chip feeding ADC1 (`Radio::data_af`), and the next capture takes the wide decimator.
                 DATA_RX.store(claim == Claim::None && running.data(), Relaxed);
+                // Voice branch: M17 voice runs only while the M17 decoder owns the slot and the active slot's
+                // squelch is open; any other state stops playback and releases the audio route.
+                #[cfg(feature = "voice")]
+                {
+                    let on = claim == Claim::None && running == DecoderKind::M17 && voice_open;
+                    if !on && voice_playing {
+                        voice_stop(&mut voice_playing);
+                    }
+                    crate::voice::set_enabled(on);
+                }
                 // PWR-26.9: AFSK only while the APRS slot's squelch is open, and its tail; the pager decoder always
                 let want = claim != Claim::None || kind != DecoderKind::Off && (kind != DecoderKind::Afsk || sq || tail != 0) || listen != 0 || meter_on;
                 if want && !capturing {
@@ -674,12 +788,23 @@ pub async fn task() {
             Either4::First(DspCmd::Beep { .. }) => {} // beeps are the BK4829's (SND-11)
             Either4::Second(None) => {
                 // APRS-56.7: running with no samples: started again from scratch, and counted
+                #[cfg(feature = "voice")]
+                if voice_playing {
+                    voice_stop(&mut voice_playing);
+                }
                 audio::capture_stop();
                 adc::init();
                 audio::capture_start();
                 CAPTURE_RESTARTS.fetch_add(1, Relaxed);
             }
-            Either4::Second(Some(half)) => {
+            Either4::Second(Some(h)) => {
+                // Voice branch: bit 7 marks a DAC half to refill from the M17 voice PCM ring.
+                #[cfg(feature = "voice")]
+                if h & 0x80 != 0 {
+                    voice_dac(&mut voice_playing, &mut voice_tail, (h & 0x7F) as usize);
+                    continue;
+                }
+                let half = h;
                 // APRS-56.4: the half's wake and work times, bench builds only (decision 363)
                 #[cfg(feature = "bench")]
                 let (t0, mhz) = (crate::hal::time::cycles(), crate::hal::clock::mhz().max(1));
@@ -770,6 +895,10 @@ pub async fn task() {
             Either4::Fourth(Some(never)) => match never {},
             #[cfg(all(feature = "tx", feature = "bench"))]
             Either4::Fourth(Some((g, eq))) => {
+                #[cfg(feature = "voice")]
+                if voice_playing {
+                    voice_stop(&mut voice_playing);
+                }
                 if capturing {
                     audio::capture_stop();
                 }
@@ -782,6 +911,10 @@ pub async fn task() {
             }
             Either4::Third(Either3::Second(send)) => {
                 // SSTV-5: the picture out of DAC1; the capture (SSTV's own, on its screen) back after
+                #[cfg(feature = "voice")]
+                if voice_playing {
+                    voice_stop(&mut voice_playing);
+                }
                 if capturing {
                     audio::capture_stop();
                 }
@@ -796,6 +929,10 @@ pub async fn task() {
                 crate::chan::TERM_WAKE.signal(());
             }
             Either4::Third(Either3::First(frame)) => {
+                #[cfg(feature = "voice")]
+                if voice_playing {
+                    voice_stop(&mut voice_playing);
+                }
                 if capturing {
                     audio::capture_stop();
                 }
@@ -822,6 +959,10 @@ pub async fn task() {
             Either4::Third(Either3::Third(never)) => match never {},
             #[cfg(feature = "tx")]
             Either4::Third(Either3::Third(gen)) => {
+                #[cfg(feature = "voice")]
+                if voice_playing {
+                    voice_stop(&mut voice_playing);
+                }
                 if capturing {
                     audio::capture_stop();
                 }
