@@ -3,9 +3,9 @@
 #![allow(dead_code)]
 
 use std::sync::Mutex;
-use uambe::{AmbeEnc, FRAME_BYTES, SAMPLES_PER_FRAME};
+use uambe::{AmbeEnc, AmbeScratch, FRAME_BYTES, SAMPLES_PER_FRAME};
 
-/// The C encoder keeps a per-call scratch and a few static buffers, so tests
+/// The double-precision reference oracle keeps its own C statics, so tests
 /// in one binary must not call it from two threads at once.
 pub static LOCK: Mutex<()> = Mutex::new(());
 
@@ -43,11 +43,15 @@ pub fn signal(name: &str, frames: usize) -> Vec<[i16; SAMPLES_PER_FRAME]> {
 
 /// Encode a whole signal, pushing one zero frame at the end to flush the
 /// encoder's one-frame look-ahead.  Returns one 9-byte frame per input frame.
-pub fn encode_all(enc: &mut AmbeEnc, pcm: &[[i16; SAMPLES_PER_FRAME]]) -> Vec<[u8; FRAME_BYTES]> {
+pub fn encode_all(
+    enc: &mut AmbeEnc,
+    scratch: &mut AmbeScratch,
+    pcm: &[[i16; SAMPLES_PER_FRAME]],
+) -> Vec<[u8; FRAME_BYTES]> {
     let mut out = Vec::with_capacity(pcm.len());
     let mut frame = [0u8; FRAME_BYTES];
     for (i, block) in pcm.iter().enumerate() {
-        let got = enc.encode(block, &mut frame);
+        let got = enc.encode_with_scratch(scratch, block, &mut frame);
         if i == 0 {
             assert!(!got, "the first call only fills the look-ahead");
         }
@@ -56,7 +60,10 @@ pub fn encode_all(enc: &mut AmbeEnc, pcm: &[[i16; SAMPLES_PER_FRAME]]) -> Vec<[u
         }
     }
     let zeros = [0i16; SAMPLES_PER_FRAME];
-    assert!(enc.encode(&zeros, &mut frame), "flush frame must be produced");
+    assert!(
+        enc.encode_with_scratch(scratch, &zeros, &mut frame),
+        "flush frame must be produced"
+    );
     out.push(frame);
     assert_eq!(out.len(), pcm.len());
     out

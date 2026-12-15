@@ -7,8 +7,6 @@
 #include "ambe_tables.h"
 #include "ambe_fx.h"
 
-int32_t ambe_scratch[AMBE_SCRATCH_WORDS];
-
 static const uint8_t W[36] = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 2, 0, 2, 0, 2,
                               0, 2, 0, 2, 0, 2, 0, 2};
 static const uint8_t X[36] = {23, 10, 22, 9, 21, 8, 20, 7, 19, 6, 18, 5, 17, 4, 16, 3, 15, 2, 14, 1, 13, 0, 12, 10,

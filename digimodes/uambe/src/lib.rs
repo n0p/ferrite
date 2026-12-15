@@ -8,19 +8,22 @@
 //! first), exactly what [`udmr::ambe::decode_frame`](../udmr/ambe/index.html)
 //! takes apart for `umbelib::Ambe2450::decode`.
 //!
-//! The C sources are the unmodified fixed-point encoder from
-//! `va3bpf/dmr-vocoder` (BSD-3 clause 4: no commercial use; see
-//! `third_party/ambe/LICENSE` and `CREDITS`).  Private experimental use only.
+//! The C sources are the fixed-point encoder from `va3bpf/dmr-vocoder`
+//! (BSD-3 clause 4: no commercial use; see `third_party/ambe/LICENSE` and
+//! `CREDITS`), minimally adapted so the work scratch is caller-owned
+//! (`ambe_work` / [`AmbeScratch`]) and the encoder is reentrant.
+//! Private experimental use only.
 //!
 //! ```
-//! use uambe::AmbeEnc;
+//! use uambe::{AmbeEnc, AmbeScratch};
 //! let mut enc = AmbeEnc::new();
+//! let mut scratch = AmbeScratch::new();
 //! let pcm = [0i16; 160];
 //! let mut frame = [0u8; 9];
 //! // First call only fills the look-ahead and returns false.
-//! assert!(!enc.encode(&pcm, &mut frame));
+//! assert!(!enc.encode_with_scratch(&mut scratch, &pcm, &mut frame));
 //! // Push one frame of zeros to flush the encoder's delay.
-//! assert!(enc.encode(&pcm, &mut frame));
+//! assert!(enc.encode_with_scratch(&mut scratch, &pcm, &mut frame));
 //! ```
 
 #![no_std]
@@ -29,8 +32,9 @@
 mod ffi {
     extern "C" {
         pub fn uambe_init(e: *mut u8);
-        pub fn uambe_encode(e: *mut u8, input: *const i16, out9: *mut u8) -> i32;
+        pub fn uambe_encode(e: *mut u8, w: *mut u8, input: *const i16, out9: *mut u8) -> i32;
         pub fn uambe_state_size() -> u32;
+        pub fn uambe_work_size() -> u32;
     }
 }
 
@@ -46,12 +50,49 @@ pub const DELAY_FRAMES: usize = 1;
 
 /// AMBE+2 encoder state: the caller pays `STATE_BYTES` bytes of RAM, no heap.
 /// Place it in a `static` (or an arena) and call [`init`](Self::init) once, or
-/// use [`new`](Self::new).  The C encoder also keeps its work scratch and a few
-/// per-call buffers as private statics (~11 KB of `.bss`): the encoder is not
-/// reentrant, so only one encode sequence runs at a time.
+/// use [`new`](Self::new).  The C encoder keeps no mutable file-scope state:
+/// its work scratch (10,968 bytes: FFT/E(P)/tracker/quantizer area, cumulative
+/// spectrum, harmonic fit, spectrum parts and the rate flag) lives in the
+/// caller's [`AmbeScratch`], so one encoder and scratch are reentrant.
 #[repr(C, align(8))]
 pub struct AmbeEnc {
     state: [u8; STATE_BYTES],
+}
+
+/// Caller-owned work scratch for the AMBE+2 encoder: `BYTES` bytes (10,968 on
+/// both host x86-64 and the thumbv7em target, no pointers in the struct).
+/// One per encoder in use; it may be zeroed once and reused across frames or
+/// encode sequences.  Pass it to [`AmbeEnc::encode_with_scratch`].
+#[repr(C, align(8))]
+pub struct AmbeScratch {
+    work: [u8; WORK_BYTES],
+}
+
+impl AmbeScratch {
+    /// Size of the C work scratch in bytes (10,968).
+    pub const BYTES: usize = WORK_BYTES;
+
+    /// A zeroed scratch, usable in a `const`/`static` item.
+    pub const fn zeroed() -> Self {
+        Self { work: [0; WORK_BYTES] }
+    }
+
+    /// A fresh zeroed scratch.
+    pub fn new() -> Self {
+        Self::zeroed()
+    }
+
+    /// Size reported by the C side for the work scratch actually compiled.
+    pub fn c_scratch_size() -> usize {
+        // SAFETY: pure getter, no arguments.
+        unsafe { ffi::uambe_work_size() as usize }
+    }
+}
+
+impl Default for AmbeScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AmbeEnc {
@@ -80,15 +121,28 @@ impl AmbeEnc {
         e
     }
 
-    /// Encode one 160-sample PCM frame.  Returns `true` once the look-ahead is
-    /// full and `out` holds the encoded 9-byte DMR AMBE+2 frame (the first
-    /// call returns `false` and leaves `out` untouched; push [`DELAY_FRAMES`]
-    /// zero frames at the end to flush the final frame).
-    pub fn encode(&mut self, pcm: &[i16; SAMPLES_PER_FRAME], out: &mut [u8; FRAME_BYTES]) -> bool {
-        // SAFETY: state is initialised and exclusively borrowed; pcm and out
-        // are 160 and 9 elements as the C API requires.
+    /// Encode one 160-sample PCM frame using the caller's `scratch`.  Returns
+    /// `true` once the look-ahead is full and `out` holds the encoded 9-byte
+    /// DMR AMBE+2 frame (the first call returns `false` and leaves `out`
+    /// untouched; push [`DELAY_FRAMES`] zero frames at the end to flush the
+    /// final frame).  Only this encoder and `scratch` are touched: two
+    /// encoders with their own scratch are independent (reentrant).
+    pub fn encode_with_scratch(
+        &mut self,
+        scratch: &mut AmbeScratch,
+        pcm: &[i16; SAMPLES_PER_FRAME],
+        out: &mut [u8; FRAME_BYTES],
+    ) -> bool {
+        // SAFETY: state is initialised and exclusively borrowed; scratch is
+        // WORK_BYTES aligned to 8 and exclusively borrowed; pcm and out are
+        // 160 and 9 elements as the C API requires.
         let rc = unsafe {
-            ffi::uambe_encode(self.state.as_mut_ptr(), pcm.as_ptr(), out.as_mut_ptr())
+            ffi::uambe_encode(
+                self.state.as_mut_ptr(),
+                scratch.work.as_mut_ptr(),
+                pcm.as_ptr(),
+                out.as_mut_ptr(),
+            )
         };
         rc != 0
     }

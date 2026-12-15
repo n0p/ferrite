@@ -1117,13 +1117,13 @@ fn dmr_channels_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::dmr::
 fn dmr_contacts_lines<S: ChannelStore>(cx: &Cx<S>, s: &screens::dmr::DmrContacts, d: &mut Desc) {
     use crate::dmr::DMR_CONTACTS;
     let data = cx.store.data();
-    let n = DMR_CONTACTS as u16 + 1;
-    let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+    let n = DMR_CONTACTS + 1;
+    let keep = |i: u16| i == DMR_CONTACTS || data.dmr_contact(i as u8).is_some();
     let cur = s.cur.shown(n, screens::lists::ROWS2C, &keep);
     let Some(l) = d.ln() else { return };
     l.push(b"dmrcontacts");
     kns(l, "sel top n", &[cur.sel as u32, cur.top as u32, n as u32]);
-    if cur.sel < DMR_CONTACTS as u16 {
+    if cur.sel < DMR_CONTACTS {
         if let Some(c) = data.dmr_contact(cur.sel as u8) {
             kns(l, "kind id", &[c.kind as u32, c.id]);
             kq(l, "name", c.name.as_bytes());

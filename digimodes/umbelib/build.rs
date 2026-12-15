@@ -8,7 +8,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SOURCES: &[&str] = &["mbelib.c", "ambe3600x2450.c", "umbelib.c"];
@@ -68,8 +68,8 @@ fn run(program: &str, args: &[String]) -> String {
 fn compile(
     cc: &str,
     flags: &[String],
-    src: &PathBuf,
-    obj: &PathBuf,
+    src: &Path,
+    obj: &Path,
 ) {
     let mut args = flags.to_vec();
     args.push("-c".into());

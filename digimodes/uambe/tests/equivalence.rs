@@ -1,6 +1,6 @@
 mod common;
 use common::{encode_all, signal, unpack_b, RefEnc, LOCK};
-use uambe::{AmbeEnc, FRAME_BYTES, SAMPLES_PER_FRAME};
+use uambe::{AmbeEnc, AmbeScratch, FRAME_BYTES, SAMPLES_PER_FRAME};
 
 fn encode_ref_all(pcm: &[[i16; SAMPLES_PER_FRAME]]) -> Vec<[u8; FRAME_BYTES]> {
     let mut enc = RefEnc::new();
@@ -40,7 +40,8 @@ fn matches_double_reference_on_synthetic_frames() {
     for (name, nframes, min_mean, min_b0, min_b1) in specs {
         let pcm = signal(name, nframes);
         let mut fixed = AmbeEnc::new();
-        let ff = encode_all(&mut fixed, &pcm);
+        let mut scratch = AmbeScratch::new();
+        let ff = encode_all(&mut fixed, &mut scratch, &pcm);
         let rf = encode_ref_all(&pcm);
         assert_eq!(ff.len(), rf.len(), "{name}: frame count");
 

@@ -575,8 +575,8 @@ mod tests {
         lsf.encode(&mut payload);
         bits.push_u16(um17::sync::LSF);
         bits.push_bytes(&payload, um17::PAYLOAD_BITS);
-        for i in 0..2usize {
-            let frame = um17::StreamFrame { number: i as u16, end: i == 1, payload: voice_payloads[i] };
+        for (i, voice) in voice_payloads.iter().enumerate() {
+            let frame = um17::StreamFrame { number: i as u16, end: i == 1, payload: *voice };
             let lich = um17::Lich::of(&lsf_bytes, i as u8).expect("a LICH chunk");
             frame.encode(&lich, &mut payload);
             bits.push_u16(um17::sync::STREAM);
@@ -586,7 +586,7 @@ mod tests {
         let preamble: Vec<i8> = (0..192).map(|i| if i % 2 == 0 { 3 } else { -3 }).collect();
         let mut audio = samples(&preamble, cfg);
         audio.extend(samples(&bits.symbols(DibitMap::M17), cfg));
-        audio.extend(core::iter::repeat(0i16).take(16 * (cfg.rate_hz / 4800) as usize));
+        audio.extend(core::iter::repeat_n(0i16, 16 * (cfg.rate_hz / 4800) as usize));
 
         let mut d = Decoder::m17();
         let mut codec = ucodec2::Codec2_3200::new();
@@ -753,14 +753,14 @@ mod tests {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
             *bit = ((x >> 16) & 1) as u8;
         }
-        for j in 0..4 {
-            d[j] = (b0 >> (3 - j)) & 1;
+        for (j, bit) in d[..4].iter_mut().enumerate() {
+            *bit = (b0 >> (3 - j)) & 1;
         }
-        for j in 0..3 {
-            d[37 + j] = (b0 >> (2 - j)) & 1;
+        for (j, bit) in d[37..40].iter_mut().enumerate() {
+            *bit = (b0 >> (2 - j)) & 1;
         }
-        for j in 0..4 {
-            d[4 + j] = (b1 >> (4 - j)) & 1;
+        for (j, bit) in d[4..8].iter_mut().enumerate() {
+            *bit = (b1 >> (4 - j)) & 1;
         }
         d[35] = b1 & 1;
         d
@@ -783,7 +783,8 @@ mod tests {
         for i in 0..udmr::SLOT_BITS {
             bits.push((bytes[i / 8] >> (7 - i % 8)) & 1);
         }
-        bits.chunks_exact(2).map(|c| (c[0] << 1) | c[1]).collect()
+        let (pairs, _) = bits.as_chunks::<2>();
+        pairs.iter().map(|c| (c[0] << 1) | c[1]).collect()
     }
 
     fn bs_cach() -> udmr::Cach {
@@ -831,7 +832,7 @@ mod tests {
         let syms: Vec<i8> = dibits.iter().map(|&d| DibitMap::DMR.symbol(d)).collect();
         let mut out = samples(&preamble, cfg);
         out.extend(samples(&syms, cfg));
-        out.extend(core::iter::repeat(0i16).take(16 * (cfg.rate_hz / 4800) as usize));
+        out.extend(core::iter::repeat_n(0i16, 16 * (cfg.rate_hz / 4800) as usize));
         out
     }
 

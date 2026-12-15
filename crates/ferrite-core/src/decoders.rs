@@ -302,6 +302,10 @@ pub struct DmrFrame {
     /// 72-bit AMBE+2 frames, 27 bytes. None for a data or control burst.
     #[cfg(any(feature = "voice", test))]
     pub voice: Option<[u8; udmr::ambe::BURST_BYTES]>,
+    /// Voice branch: the Link Control this burst carried or completed — the Voice LC Header, a Terminator with LC,
+    /// or the embedded LC whose last fragment arrived in this burst. None when the burst carries none.
+    #[cfg(any(feature = "voice", test))]
+    pub lc: Option<udmr::LinkControl>,
 }
 
 /// The two soft bits a 4FSK symbol carries, the dibit's first bit first: positive a one, negative a zero, the
@@ -449,6 +453,11 @@ struct DmrLayer {
     /// bursts B to F carry embedded signalling at 60 ms slots on the same TDMA channel).
     #[cfg(any(feature = "voice", test))]
     voice: Option<VoiceTrack>,
+    /// Voice branch: the four 32-bit fragments of the embedded LC being collected (B to E) and how many are in.
+    #[cfg(any(feature = "voice", test))]
+    emb_lc: [u8; udmr::lc::EMBEDDED_LC_BYTES],
+    #[cfg(any(feature = "voice", test))]
+    emb_lc_state: u8,
 }
 
 /// Voice branch: where the next embedded-signalling voice burst of a superframe will start.
@@ -517,6 +526,10 @@ impl DmrRx {
                 missed: 0,
                 #[cfg(any(feature = "voice", test))]
                 voice: None,
+                #[cfg(any(feature = "voice", test))]
+                emb_lc: [0; udmr::lc::EMBEDDED_LC_BYTES],
+                #[cfg(any(feature = "voice", test))]
+                emb_lc_state: 0,
             },
         }
     }
@@ -885,6 +898,42 @@ impl DmrLayer {
         }
     }
 
+    /// Voice branch: collect the 32-bit embedded LC fragments of bursts B..E under their LCSS and decode the
+    /// BPTC(128,72) block when the last arrives. The control lands in `f.lc` on that burst.
+    #[cfg(any(feature = "voice", test))]
+    fn embedded_lc(&mut self, b: &udmr::Burst, emb: udmr::Emb, f: &mut DmrFrame) {
+        use udmr::Lcss;
+        let bits = b.embedded();
+        match emb.lcss {
+            Lcss::First => {
+                if bits.copy_to(&mut self.emb_lc[..4]).is_some() {
+                    self.emb_lc_state = 1;
+                }
+            }
+            Lcss::Continuation => {
+                if (1..=2).contains(&self.emb_lc_state) {
+                    let at = self.emb_lc_state as usize * 4;
+                    if bits.copy_to(&mut self.emb_lc[at..at + 4]).is_some() {
+                        self.emb_lc_state += 1;
+                    }
+                } else {
+                    self.emb_lc_state = 0;
+                }
+            }
+            Lcss::Last => {
+                let have = self.emb_lc_state == 3;
+                self.emb_lc_state = 0;
+                if have && bits.copy_to(&mut self.emb_lc[12..16]).is_some() {
+                    if let Ok((lc, fixed)) = udmr::lc::decode_embedded(udmr::Bits::full(&self.emb_lc)) {
+                        f.lc = Some(lc);
+                        f.fixed = f.fixed.saturating_add(fixed);
+                    }
+                }
+            }
+            Lcss::Single => self.emb_lc_state = 0,
+        }
+    }
+
     /// One burst: its colour code and data type from the Slot Type, then the payload's own check.
     #[inline(never)]
     fn burst(&mut self, b: &udmr::Burst, slot: u8, fixed: u8, w: &Want, confidence: u8, found: &mut impl FnMut(Found)) {
@@ -898,6 +947,8 @@ impl DmrLayer {
             confidence,
             #[cfg(any(feature = "voice", test))]
             voice: None,
+            #[cfg(any(feature = "voice", test))]
+            lc: None,
         };
         if w.kind.is_voice() {
             // A voice burst: the call is up, and its colour code is the EMB's.
@@ -913,11 +964,10 @@ impl DmrLayer {
                     if let Ok((emb, e)) = b.emb() {
                         f.cc = emb.cc;
                         f.fixed = f.fixed.saturating_add(e);
+                        self.embedded_lc(b, emb, &mut f);
                     }
-                } else if let Ok((emb, e)) = b.emb() {
-                    f.cc = emb.cc;
-                    f.fixed = f.fixed.saturating_add(e);
                 }
+                // Burst A's centre is the 48-bit voice sync, not an EMB: it carries no colour code (0 here).
                 let v = b.vocoder();
                 f.voice = Some(*v.raw());
             }
@@ -948,6 +998,31 @@ impl DmrLayer {
             }
             dt @ (udmr::DataType::DataHeader | udmr::DataType::RateHalfData | udmr::DataType::RateOneData) => {
                 self.message(b, dt, &mut f, found);
+            }
+            udmr::DataType::VoiceLcHeader | udmr::DataType::TerminatorWithLc => {
+                #[cfg(any(feature = "voice", test))]
+                {
+                    let Ok((pdu, e)) = b.pdu() else {
+                        self.missed += 1;
+                        return;
+                    };
+                    f.fixed = f.fixed.saturating_add(e);
+                    let Ok((lc, e)) = udmr::LinkControl::from_pdu(st.data_type, &pdu) else {
+                        self.missed += 1;
+                        return;
+                    };
+                    f.fixed = f.fixed.saturating_add(e);
+                    f.lc = Some(lc);
+                    f.data = DmrData::Other(st.data_type);
+                    self.frames += 1;
+                    found(Found::Dmr(&f));
+                }
+                #[cfg(not(any(feature = "voice", test)))]
+                {
+                    f.data = DmrData::Other(st.data_type);
+                    self.frames += 1;
+                    found(Found::Dmr(&f));
+                }
             }
             dt => {
                 f.data = DmrData::Other(dt);

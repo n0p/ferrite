@@ -57,6 +57,6 @@ fn matches_unoptimised_mbelib_uvq3() {
 fn state_sizes_agree() {
     assert_eq!(Ambe2450::c_state_size(), Ambe2450::STATE_BYTES);
     assert!(core::mem::size_of::<Ambe2450>() >= Ambe2450::STATE_BYTES);
-    assert!(Ambe2450::STATE_BYTES >= 3 * 1164);
+    const { assert!(Ambe2450::STATE_BYTES >= 3 * 1164) };
     assert_eq!(BITS, umbelib::AMBE_BITS);
 }

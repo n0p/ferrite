@@ -20,6 +20,8 @@
 //! - [`crc`]: the CRC-CCITT and CRC-8 checks DMR uses.
 //! - [`burst`]: voice and data bursts assembled and taken apart, with sync, EMB and CACH where they belong.
 //! - [`ambe`]: the AMBE+2 channel frames in a voice burst's 216 vocoder bits, 72 bits each back to 49 vocoder bits.
+//! - [`lc`]: voice Link Control — Group/Unit Voice Channel User and Terminator with LC (RS(12,9) with 0x96/0x99
+//!   masks), the embedded LC BPTC(128,72) fragments of bursts B..E, and the six-burst voice superframe builder.
 //! - [`csbk`]: control signalling blocks — unit-to-unit (P2P), broadcast, preamble, NACK — with CRC and colour code.
 //! - [`shortdata`]: UDT short data (SMS): header, payload, CRC and a simple text codec.
 //!
@@ -51,6 +53,7 @@ pub mod crc;
 pub mod csbk;
 pub mod emb;
 pub mod hamming;
+pub mod lc;
 pub mod rc;
 pub mod rs;
 pub mod shortdata;
@@ -63,6 +66,7 @@ pub use burst::{Burst, OutboundSlot};
 pub use cach::{AccessType, Cach, Lcss, TdmaChannel};
 pub use csbk::{Csbk, Opcode, Pdu};
 pub use emb::Emb;
+pub use lc::{LinkControl, VoiceSuperframe};
 pub use rc::Rc;
 pub use rs::{DATA_SYMBOLS, PARITY_SYMBOLS};
 pub use shortdata::{ShortData, UdtFormat};

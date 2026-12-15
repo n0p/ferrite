@@ -16,6 +16,30 @@ typedef float ambe_real;
 
 #define AMBE_N 160   /* samples a frame, 20 ms at 8 kHz */
 
+/* Frame layer keeps its work in the caller's ambe_work: no mutable file-scope
+   state, so one encoder and its scratch are reentrant across calls/threads. */
+#ifndef AMBE_FSH
+#define AMBE_FSH 1
+#endif
+#define AMBE_NFFT (1024 >> AMBE_FSH)
+#define AMBE_NBINS (AMBE_NFFT / 2 + 1)
+#define AMBE_SCRATCH_WORDS 2052
+#define AMBE_FIT_POINTS 58
+
+typedef struct {
+    uint32_t en[AMBE_FIT_POINTS], proj[AMBE_FIT_POINTS], ww[AMBE_FIT_POINTS];
+} ambe_fit;
+
+/* One frame's work scratch; 10,968 bytes on every target (no pointers). */
+typedef struct {
+    int32_t scratch[AMBE_SCRATCH_WORDS];  /* 8,208 B: FFT, E(P), tracker, quantizer */
+    uint32_t spec_e[AMBE_NBINS + 1];      /* 1,032 B: cumulative spectrum energy per bin */
+    ambe_fit fit;                         /* 696 B: harmonic fit of the moment */
+    int16_t sr[AMBE_NBINS];               /* 514 B: spectrum real part */
+    int16_t si[AMBE_NBINS];               /* 514 B: spectrum imaginary part */
+    int dstar_rate;                       /* 4 B: D-STAR rate flag */
+} ambe_work;
+
 /* ---- frame layer (ambe_frame.c) ---- */
 
 /* 49 vocoder bits (one a byte, 0 / 1) -> 9 bytes */
@@ -103,9 +127,10 @@ void ambe_enc_init(ambe_encoder *e);
 /* the same encoder for D-STAR (AMBE 3600x2400: the frames as sent; no speech: D-STAR's standard silence frame) */
 void ambe_enc_init_dstar(ambe_encoder *e);
 /* 160 input samples in; a frame out (returns 1) once the look-ahead is there: the output lags the input by
-   AMBE_ENC_DELAY frames. At the end, push AMBE_ENC_DELAY frames of zeros to get the last ones. */
+   AMBE_ENC_DELAY frames. At the end, push AMBE_ENC_DELAY frames of zeros to get the last ones. `w` is the
+   caller-owned work scratch (ambe_work); no mutable file-scope state is used. */
 #define AMBE_ENC_DELAY 1
-int ambe_enc_frame(ambe_encoder *e, const int16_t in[AMBE_N], uint8_t out9[9]);
+int ambe_enc_frame(ambe_encoder *e, ambe_work *w, const int16_t in[AMBE_N], uint8_t out9[9]);
 
 /* profiling (-DAMBE_PROFILE): the user defines both; ambe_enc.c adds APB clocks a step into ambe_prof[] */
 #define AMBE_PROF_N 24

@@ -11,10 +11,8 @@
 #define AMBE_RAM
 #endif
 
-/* One work area for the steps of a frame that never run at the same time (the encoder's FFT, E(P), tracker and
-   quantizer, the decoder's synthesis): RAM is short on the radio. */
-#define AMBE_SCRATCH_WORDS 2052
-extern int32_t ambe_scratch[AMBE_SCRATCH_WORDS];
+/* The encoder's work scratch is the caller's ambe_work (ambe.h): there is no
+   shared file-scope ambe_scratch any more. */
 
 /* cos of a phase (2^32 = 2 pi), Q12: from the quarter table, cos(pi - x) = -cos(x), cos(2 pi - x) = cos(x) */
 static inline int32_t cos_q12(uint32_t ph)

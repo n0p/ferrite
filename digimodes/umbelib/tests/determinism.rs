@@ -8,8 +8,8 @@ fn deterministic_repeat_and_panic_free() {
     let mut b = [0i16; SAMPLES_PER_FRAME];
     // Fixed normal voiced-ish frame (b0=40, b1=0) and silence frame.
     let mut frame = [0u8; 49];
-    for j in 0..4 {
-        frame[j] = (40u8 >> (3 - j)) & 1;
+    for (j, bit) in frame[..4].iter_mut().enumerate() {
+        *bit = (40u8 >> (3 - j)) & 1;
     }
     frame[37] = 1; // b0 = 40
     for f in 0..4 {

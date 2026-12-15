@@ -9,20 +9,20 @@ pub const BITS: usize = 49;
 pub fn make_frame(b0: u8, b1: u8, seed: u32) -> [u8; BITS] {
     let mut d = [0u8; BITS];
     let mut x = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-    for i in 0..BITS {
+    for bit in d.iter_mut() {
         x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-        d[i] = ((x >> 16) & 1) as u8;
+        *bit = ((x >> 16) & 1) as u8;
     }
     // b0 bits: ambe_d[0..4] (msb first) and ambe_d[37..40]
-    for j in 0..4 {
-        d[j] = (b0 >> (3 - j)) & 1;
+    for (j, bit) in d[..4].iter_mut().enumerate() {
+        *bit = (b0 >> (3 - j)) & 1;
     }
-    for j in 0..3 {
-        d[37 + j] = (b0 >> (2 - j)) & 1;
+    for (j, bit) in d[37..40].iter_mut().enumerate() {
+        *bit = (b0 >> (2 - j)) & 1;
     }
     // b1 bits: ambe_d[4..8] << 4..1 and ambe_d[35] bit 0
-    for j in 0..4 {
-        d[4 + j] = (b1 >> (4 - j)) & 1;
+    for (j, bit) in d[4..8].iter_mut().enumerate() {
+        *bit = (b1 >> (4 - j)) & 1;
     }
     d[35] = b1 & 1;
     d
@@ -65,7 +65,7 @@ pub struct Ref {
 impl Ref {
     pub fn new() -> Self {
         let size = unsafe { ref_state_size() } as usize;
-        let words = (size + 3) / 4;
+        let words = size.div_ceil(4);
         let mut mem = vec![0u32; words];
         unsafe { ref_init(mem.as_mut_ptr() as *mut u8) };
         Ref { mem }

@@ -1,6 +1,6 @@
 mod common;
 use common::{encode_all, signal, LOCK};
-use uambe::{AmbeEnc, SAMPLES_PER_FRAME};
+use uambe::{AmbeEnc, AmbeScratch, SAMPLES_PER_FRAME};
 use umbelib::Ambe2450;
 
 /// Encoded DMR AMBE+2 frames must go through udmr's 72->49 FEC and
@@ -12,7 +12,8 @@ fn roundtrip_through_udmr_and_umbelib() {
     for name in ["sine", "noise", "complex"] {
         let pcm = signal(name, 20);
         let mut enc = AmbeEnc::new();
-        let frames = encode_all(&mut enc, &pcm);
+        let mut scratch = AmbeScratch::new();
+        let frames = encode_all(&mut enc, &mut scratch, &pcm);
         let mut dec = Ambe2450::new();
         let mut dec2 = Ambe2450::new();
         let mut total_energy: u64 = 0;

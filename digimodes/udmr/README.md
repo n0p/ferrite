@@ -21,6 +21,7 @@ voice burst, embedded signalling      vocoder 108 | EMB 8 | embedded 32 | EMB 8 
 | `crc` | CRC-CCITT (0x1021, initial 0, final inversion) and CRC-8 (0x07) | 16 / 8 bits |
 | `hamming`, `blocks` | the small codes above, from the standard's generator matrices | |
 | `burst` | voice and data bursts assembled and taken apart (voice with sync or EMB, data with sync or EMB + Reverse Channel), and the CACH + burst outbound slot | 264 / 288 bits |
+| `lc` | voice Link Control: Group/Unit Voice Channel User and Terminator with LC (RS(12,9), masks 0x96/0x99), embedded LC BPTC(128,72) with 5-bit checksum, and a six-burst voice superframe from 18 AMBE frames | 96 / 128 bits |
 | `rc` | Reverse Channel PDU: 11 bits, Hamming (16,11,4) and a copy, as a data burst's centre carries them | 32 bits |
 | `csbk` | unit-to-unit (P2P) request and answer, base-station broadcast activation, preamble, NACK; CRC-CCITT, mask 0xA5A5, colour code checked in the Slot Type | 96 bits |
 | `shortdata` | UDT header, data blocks, message CRC, ISO 7-bit and ISO 8859-1 text | 96 bits/block, 34 octets of data |
@@ -43,9 +44,9 @@ distance; `tests/frames.rs` takes a slot off a bit stream by its sync and reads 
 ## What is not here yet
 
 - Transmission timing (TDMA slots and frames) and the modem: a burst is bits, `u4fsk` is the radio.
-- The variable-length BPTC of embedded signalling (§B.2.1) and of the Short LC in the CACH (§B.2.3): the 32-bit
-  embedded field and the 17 CACH payload bits are carried opaquely, so a voice LC header/terminator and a Short LC
-  cannot be built yet.
+- The variable-length BPTC of the Short LC in the CACH (§B.2.3): the 17 CACH payload bits are carried opaquely, so
+  a Short LC cannot be built yet (the embedded-signalling BPTC(128,72) and the voice LC header/terminator are in
+  [`lc`](src/lc.rs); an embedded Reverse Channel field in a voice burst's centre is not built).
 - Rate ¾ trellis and rate 1 payload coding (BPTC(196,96) is what every payload here uses).
 - Direct-mode sync patterns: the table has none, so a direct-mode burst is matched with the mobile station's patterns.
 - Text: the 16-bit Unicode UDT format and the exact pad-nibble rules, both `TODO(source)` on TS 102 361-3, which was

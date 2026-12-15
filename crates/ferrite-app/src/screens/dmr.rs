@@ -768,9 +768,9 @@ pub struct DmrContacts {
 
 impl DmrContacts {
     pub fn new(store: &impl ChannelStore) -> Self {
-        let n = DMR_CONTACTS as u16 + 1;
+        let n = DMR_CONTACTS + 1;
         let data = store.data();
-        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let keep = |i: u16| i == DMR_CONTACTS || data.dmr_contact(i as u8).is_some();
         DmrContacts { cur: Cursor::first(n, &keep) }
     }
 }
@@ -791,13 +791,13 @@ impl View for DmrContacts {
 
     fn key(self, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
         use Press::*;
-        let n = DMR_CONTACTS as u16 + 1;
+        let n = DMR_CONTACTS + 1;
         let data = store.data();
-        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let keep = |i: u16| i == DMR_CONTACTS || data.dmr_contact(i as u8).is_some();
         let cur = self.cur.shown(n, ROWS2C, &keep);
         match (e.key, e.press) {
             (Key::Up | Key::Down, Short | Repeat) => self.knob(app, if e.key == Key::Up { -1 } else { 1 }, store),
-            (Key::Menu, Short) if cur.sel == DMR_CONTACTS as u16 => {
+            (Key::Menu, Short) if cur.sel == DMR_CONTACTS => {
                 super::text::open(app, super::text::TextFor::DmrTarget, store);
             }
             (Key::Menu, Short) => {
@@ -813,17 +813,17 @@ impl View for DmrContacts {
     }
 
     fn knob(self, app: &mut App, d: i32, store: &impl ChannelStore) {
-        let n = DMR_CONTACTS as u16 + 1;
+        let n = DMR_CONTACTS + 1;
         let data = store.data();
-        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let keep = |i: u16| i == DMR_CONTACTS || data.dmr_contact(i as u8).is_some();
         let cur = self.cur.step(d, n, ROWS2C, &keep);
         app.screen = Screen::DmrContacts(DmrContacts { cur });
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
-        let n = DMR_CONTACTS as u16 + 1;
+        let n = DMR_CONTACTS + 1;
         let data = cx.store.data();
-        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let keep = |i: u16| i == DMR_CONTACTS || data.dmr_contact(i as u8).is_some();
         let cur = self.cur.shown(n, ROWS2C, &keep);
         app.page(lcd, 0u8);
         app.list_head(lcd, b"Pick target", b"");
@@ -832,7 +832,7 @@ impl View for DmrContacts {
             let mut title = Buf::<20>::new();
             let mut sub = Buf::<24>::new();
             let mut dot = false;
-            if i == DMR_CONTACTS as u16 {
+            if i == DMR_CONTACTS {
                 tag.set(b"New");
                 title.set(b"Type ID...");
                 sub.set(b"Talkgroup or contact");

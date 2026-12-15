@@ -6,8 +6,11 @@ Branch:   develop (clone 1b93128)
 Author:   Copyright (C) 2026 Junqiang Shi, VA3BPF / BG8AM
 
 The files in this directory are copied from upstream `c/ambe/` (plus the
-upstream `LICENSE`).  `uambe.c` is a local wrapper that only reports
-`sizeof(ambe_encoder)` to Rust; the vocoder C sources are unmodified.
+upstream `LICENSE`).  `uambe.c` is a local wrapper that reports the sizes of
+`ambe_encoder` and `ambe_work` to Rust; the encoder C sources are minimally
+adapted to take caller-owned `ambe_work` scratch instead of file-scope statics
+(the algorithm is unchanged; `ambe_dec.c` is kept for provenance and is not
+compiled).
 
 Licence: BSD-style licence, clause 4 (see LICENSE): use for commercial
 purposes is strictly forbidden without the written permission of the

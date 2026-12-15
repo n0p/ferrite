@@ -42,10 +42,22 @@ pub static M17_EOT_PATTERN: [i8; 8] = [3, 3, 3, 3, 3, 3, -3, 3];
 pub const DMR_PREAMBLE_SYMBOLS: usize = 192;
 /// Dibits (symbols) in one DMR burst: 264 bits / 2.
 pub const DMR_BURST_SYMBOLS: usize = 132;
-/// Symbols in one DMR outbound slot (CACH + burst): 288 bits / 2.
+/// Dibits (symbols) in one DMR outbound slot (CACH + burst): 288 bits / 2.
 pub const DMR_SLOT_SYMBOLS: usize = 144;
-/// Bytes in an outbound slot: 36.
+/// Symbols in one 60 ms same-timeslot TDMA frame: 144 dibits per 30 ms slot, two slots per frame.
+pub const DMR_VOICE_FRAME_SYMBOLS: usize = 288;
+/// Silence/guard symbols after a mobile station's 132-symbol voice or data burst in its 60 ms slot cadence.
+pub const DMR_VOICE_GUARD_SYMBOLS: usize = DMR_VOICE_FRAME_SYMBOLS - DMR_BURST_SYMBOLS;
+/// Bytes of one encoded DMR AMBE+2 frame (72 channel bits, FEC included, MSB first).
+pub const DMR_VOICE_FRAME_BYTES: usize = 9;
+/// AMBE+2 frames in one DMR voice burst: the 216 vocoder bits, three 72-bit frames.
+pub const DMR_VOICE_FRAMES_PER_BURST: usize = udmr::lc::VOCODER_BURST_BYTES / DMR_VOICE_FRAME_BYTES;
+/// Frames the streaming DMR voice generator's ring holds: two whole voice superframes (36 frames).
+pub const DMR_VOICE_RING: usize = 2 * udmr::lc::FRAMES_PER_SUPERFRAME;
+/// Bytes in one outbound slot: 36.
 const DMR_SLOT_BYTES: usize = 36;
+/// Bytes in one 264-bit burst: 33.
+const DMR_BURST_BYTES: usize = udmr::BURST_BYTES;
 /// Most UDT blocks: header + 3 data blocks (udmr::shortdata::MAX_BLOCKS + 1).
 const DMR_MAX_SLOTS: usize = 4;
 /// Most M17 frames this generator makes: 4 LSF (META blocks) + up to 3 packet frames for a 52-character message.
@@ -351,6 +363,253 @@ impl DmrGen {
     }
 }
 
+/// The streaming DMR voice transmitter's stage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DStage {
+    /// The 192-symbol alternating preamble.
+    Preamble,
+    /// The voice bursts A..F, one every 60 ms, waiting for frames when the queue is empty.
+    Voice,
+    /// The Terminator with LC burst has been sent and its guard played; only the modulator tail remains.
+    Done,
+}
+
+/// Mobile station DMR voice transmitter: a 192-symbol preamble, a Voice LC Header data burst, voice bursts
+/// A..F (A with the MS voice sync, B..E with the embedded LC fragments and F with no LC fragment), and a final
+/// Terminator with LC data burst. Each burst is 264 bits (132 symbols, no CACH on a mobile station's slot)
+/// followed by 156 symbols of guard/silence, a 60 ms same-timeslot cadence.
+///
+/// The caller queues already-encoded 9-byte AMBE+2 frames (72 channel bits each, MSB first, as the uambe
+/// encoder produces); three make one burst. `next_sample` returns DAC1 samples at 48 kHz through `u4fsk` with
+/// [`DMR_TX_AMP`], holding mid-scale while the queue is empty and flushing the modulator tail after the terminator.
+pub struct DmrVoiceGen {
+    lc: udmr::LinkControl,
+    cc: u8,
+    ts: u8,
+    header: [u8; DMR_BURST_BYTES],
+    terminator: [u8; DMR_BURST_BYTES],
+    embedded: [u8; udmr::lc::EMBEDDED_LC_BYTES],
+    frames: [[u8; DMR_VOICE_FRAME_BYTES]; DMR_VOICE_RING],
+    head: u8,
+    len: u8,
+    ending: bool,
+    phase: u8,
+    stage: DStage,
+    idx: u16,
+    burst: [u8; DMR_BURST_BYTES],
+    bit: u16,
+    emitting: bool,
+    guard: u16,
+    out: ModOut,
+}
+
+impl DmrVoiceGen {
+    /// A voice transmission from `source` to `dest` (24-bit DMR IDs), group or unit-to-unit, with colour code
+    /// `cc` and timeslot `ts` (1 or 2; a mobile station's burst carries no CACH, so the timeslot is configuration
+    /// kept with the transmission, not on-air bits).
+    pub fn new(source: u32, dest: u32, group: bool, cc: u8, ts: u8) -> Self {
+        let cc = cc & 0x0F;
+        let lc = if group {
+            udmr::LinkControl::group(dest, source)
+        } else {
+            udmr::LinkControl::unit(dest, source)
+        };
+        let header = lc
+            .header_burst(cc, udmr::Kind::MsData)
+            .expect("fixed-size voice LC header burst");
+        let terminator = lc
+            .terminator()
+            .terminator_burst(cc, udmr::Kind::MsData)
+            .expect("fixed-size terminator burst");
+        let embedded = udmr::lc::encode_embedded(&lc);
+        let cfg = TxConfig { amp: DMR_TX_AMP, ..TxConfig::dmr(RATE_HZ) };
+        DmrVoiceGen {
+            lc,
+            cc,
+            ts: if ts == 2 { 2 } else { 1 },
+            header: header.to_bytes(),
+            terminator: terminator.to_bytes(),
+            embedded: *embedded.raw(),
+            frames: [[0; DMR_VOICE_FRAME_BYTES]; DMR_VOICE_RING],
+            head: 0,
+            len: 0,
+            ending: false,
+            phase: 0,
+            stage: DStage::Preamble,
+            idx: 0,
+            burst: [0; DMR_BURST_BYTES],
+            bit: 0,
+            emitting: false,
+            guard: 0,
+            out: ModOut::new(cfg),
+        }
+    }
+
+    /// The Link Control this transmission carries.
+    pub fn link_control(&self) -> udmr::LinkControl {
+        self.lc
+    }
+
+    /// The colour code.
+    pub fn cc(&self) -> u8 {
+        self.cc
+    }
+
+    /// The configured timeslot (1 or 2).
+    pub fn ts(&self) -> u8 {
+        self.ts
+    }
+
+    /// Whether the frame ring has room for another 9-byte AMBE+2 frame and the transmission has not been ended.
+    pub fn wants_frame(&self) -> bool {
+        self.len < DMR_VOICE_RING as u8 && !self.ending && self.stage != DStage::Done
+    }
+
+    /// Queue one 9-byte AMBE+2 frame (72 channel bits, MSB first); `end` marks the last frame of the call, after
+    /// which the generator sends the Terminator with LC. False when the ring is full or the call has ended.
+    pub fn push_frame(&mut self, frame: &[u8; DMR_VOICE_FRAME_BYTES], end: bool) -> bool {
+        if !self.wants_frame() {
+            return false;
+        }
+        let at = (self.head as usize + self.len as usize) % DMR_VOICE_RING;
+        self.frames[at] = *frame;
+        self.len += 1;
+        if end {
+            self.ending = true;
+        }
+        true
+    }
+
+    /// End the call after the frames already queued: any partial burst is padded with zero frames and the
+    /// Terminator with LC closes the transmission.
+    pub fn finish(&mut self) {
+        if self.stage != DStage::Done {
+            self.ending = true;
+        }
+    }
+
+    /// Build the next voice burst (A..F) from three queued frames, consuming them. Returns false while fewer
+    /// than three are queued and the call has not ended.
+    fn next_voice_burst(&mut self) -> bool {
+        if self.len == 0 || (self.len < DMR_VOICE_FRAMES_PER_BURST as u8 && !self.ending) {
+            return false;
+        }
+        let mut payload = [0u8; udmr::lc::VOCODER_BURST_BYTES];
+        let have = (self.len as usize).min(DMR_VOICE_FRAMES_PER_BURST);
+        for i in 0..DMR_VOICE_FRAMES_PER_BURST {
+            if i < have {
+                let at = (self.head as usize + i) % DMR_VOICE_RING;
+                payload[i * DMR_VOICE_FRAME_BYTES..(i + 1) * DMR_VOICE_FRAME_BYTES]
+                    .copy_from_slice(&self.frames[at]);
+            }
+        }
+        self.head = ((self.head as usize + have) % DMR_VOICE_RING) as u8;
+        self.len -= have as u8;
+        let phase = self.phase;
+        let built = if phase == 0 {
+            udmr::Burst::voice_with_sync(udmr::Bits::full(&payload), udmr::Kind::MsVoice)
+        } else if phase <= 4 {
+            let lcss = match phase {
+                1 => udmr::Lcss::First,
+                2 | 3 => udmr::Lcss::Continuation,
+                _ => udmr::Lcss::Last,
+            };
+            let emb = udmr::Emb::new(self.cc, lcss);
+            let block = udmr::Bits::full(&self.embedded);
+            let at = (phase as usize - 1) * udmr::lc::EMBEDDED_FRAGMENT_BITS;
+            let frag = block.slice(at, udmr::lc::EMBEDDED_FRAGMENT_BITS);
+            match frag {
+                Some(frag) => udmr::Burst::voice_with_emb(udmr::Bits::full(&payload), &emb, frag),
+                None => return false,
+            }
+        } else {
+            let emb = udmr::Emb::new(self.cc, udmr::Lcss::Single);
+            let zero = [0u8; udmr::lc::EMBEDDED_FRAGMENT_BITS / 8];
+            udmr::Burst::voice_with_emb(udmr::Bits::full(&payload), &emb, udmr::Bits::full(&zero))
+        };
+        let Ok(burst) = built else {
+            return false;
+        };
+        self.burst = burst.to_bytes();
+        self.bit = 0;
+        self.emitting = true;
+        self.phase = (phase + 1) % 6;
+        true
+    }
+
+    /// The next symbol: preamble, bursts each followed by 156 guard symbols, then nothing.
+    fn next_symbol(&mut self) -> Option<i8> {
+        loop {
+            if self.emitting {
+                if self.bit >= (DMR_BURST_SYMBOLS * 2) as u16 {
+                    self.emitting = false;
+                    self.guard = DMR_VOICE_GUARD_SYMBOLS as u16;
+                    continue;
+                }
+                let b = &self.burst;
+                let bit = |i: u16| -> u8 { (b[(i / 8) as usize] >> (7 - (i % 8) as u8)) & 1 };
+                let d = (bit(self.bit) << 1) | bit(self.bit + 1);
+                let s = DibitMap::DMR.symbol(d);
+                self.bit += 2;
+                return Some(s);
+            }
+            if self.guard > 0 {
+                self.guard -= 1;
+                return Some(0);
+            }
+            match self.stage {
+                DStage::Preamble => {
+                    if self.idx as usize >= DMR_PREAMBLE_SYMBOLS {
+                        self.stage = DStage::Voice;
+                        self.phase = 0;
+                        self.burst = self.header;
+                        self.bit = 0;
+                        self.emitting = true;
+                        continue;
+                    }
+                    let s = if self.idx % 2 == 0 { 3 } else { -3 };
+                    self.idx += 1;
+                    return Some(s);
+                }
+                DStage::Voice => {
+                    if self.next_voice_burst() {
+                        continue;
+                    }
+                    if self.ending {
+                        self.stage = DStage::Done;
+                        self.burst = self.terminator;
+                        self.bit = 0;
+                        self.emitting = true;
+                        continue;
+                    }
+                    return None;
+                }
+                DStage::Done => return None,
+            }
+        }
+    }
+
+    /// The next DAC1 sample, or None once the terminator, its guard and the modulator tail are out. While the
+    /// voice queue is empty the transmitter holds mid-scale (0), as [`M17VoiceGen`] does.
+    pub fn next_sample(&mut self) -> Option<i16> {
+        if let Some(s) = self.out.take() {
+            return Some(s);
+        }
+        if let Some(sym) = self.next_symbol() {
+            self.out.push_symbol(sym);
+            return self.out.take();
+        }
+        if self.stage == DStage::Voice {
+            return Some(0);
+        }
+        if !self.out.tail_done {
+            self.out.flush();
+            return self.out.take();
+        }
+        None
+    }
+}
+
 /// The next symbol of an M17 voice transmission, or None while waiting for a
 /// stream frame (or once the EoT marker is done).
 #[cfg(feature = "voice")]
@@ -520,6 +779,8 @@ pub enum DigiGen {
     Dmr(DmrGen),
     #[cfg(feature = "voice")]
     M17Voice(M17VoiceGen),
+    #[cfg(feature = "voice")]
+    DmrVoice(DmrVoiceGen),
 }
 
 impl DigiGen {
@@ -530,6 +791,8 @@ impl DigiGen {
             DigiGen::Dmr(g) => g.next_sample(),
             #[cfg(feature = "voice")]
             DigiGen::M17Voice(g) => g.next_sample(),
+            #[cfg(feature = "voice")]
+            DigiGen::DmrVoice(g) => g.next_sample(),
         }
     }
 }
@@ -919,6 +1182,139 @@ mod tests {
         assert!(core::mem::size_of::<DigiCfg>() <= 8);
         let ts = DigiCfg::pack(DigiCfg::DMR_CC_TS, 5 | (2 << 4));
         assert_eq!(ts.value() as u8, 5 | (2 << 4));
+    }
+
+    /// DMR voice TX host loop: `DmrVoiceGen` preamble, Voice LC Header, one six-burst superframe from 18
+    /// 9-byte AMBE frames and the Terminator with LC -> DAC samples (negated, half-rate) -> `Decoder::dmr()`
+    /// returns every burst's 27 vocoder bytes unchanged, the colour code, and the header, embedded and
+    /// terminator Link Controls (group and unit-to-unit); the MS bursts carry no CACH (slot 0).
+    #[test]
+    fn dmr_voice_generator_roundtrip_recovers_ambe_and_lc() {
+        use crate::decoders::{Decoder, DmrData, Found};
+
+        fn run(group: bool, cc: u8, ts: u8, source: u32, dest: u32) {
+            let mut frames = [[0u8; 9]; 18];
+            let mut seed = 0x1234_5678u32;
+            for (i, f) in frames.iter_mut().enumerate() {
+                let mut info = [0u8; udmr::ambe::INFO_BITS];
+                for b in info.iter_mut() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = ((seed >> 31) & 1) as u8;
+                }
+                info[0] = (i as u8) & 1;
+                *f = udmr::ambe::encode_frame(&info);
+            }
+            let want_lc = if group {
+                udmr::LinkControl::group(dest, source)
+            } else {
+                udmr::LinkControl::unit(dest, source)
+            };
+            let mut g = DmrVoiceGen::new(source, dest, group, cc, ts);
+            assert_eq!((g.cc(), g.ts(), g.link_control()), (cc, ts, want_lc));
+            for (i, f) in frames.iter().enumerate() {
+                assert!(g.push_frame(f, i == frames.len() - 1), "frame {i}");
+            }
+            assert!(!g.wants_frame(), "the call is ended: no more frames");
+            let mut audio = Vec::new();
+            while let Some(s) = g.next_sample() {
+                audio.push(s);
+                assert!(audio.len() < 100_000, "generator did not stop");
+            }
+            // Preamble + 8 bursts (header, six voice, terminator) of 132 + 156 symbols, ten samples each, plus
+            // the DMR span-6 flush tail.
+            let syms = DMR_PREAMBLE_SYMBOLS + 8 * DMR_VOICE_FRAME_SYMBOLS;
+            assert_eq!(audio.len(), syms * 10 + 60);
+            let mut air = air_half(&audio);
+            air.extend(core::iter::repeat_n(0i16, 192 * 2));
+
+            let mut d = Decoder::dmr();
+            let mut voices: Vec<[u8; 27]> = Vec::new();
+            let mut headers = Vec::new();
+            let mut terms = Vec::new();
+            let mut embedded = Vec::new();
+            let mut ccs = Vec::new();
+            for chunk in air.chunks(192) {
+                d.push(chunk, |f| {
+                    if let Found::Dmr(f) = f {
+                        if let Some(v) = f.voice {
+                            voices.push(v);
+                            ccs.push(f.cc);
+                            assert!(matches!(f.data, DmrData::Voice));
+                            assert_eq!(f.slot, 0, "an MS burst has no CACH");
+                            assert_eq!(f.sync, udmr::Kind::MsVoice);
+                            if let Some(lc) = f.lc {
+                                embedded.push(lc);
+                            }
+                        } else if let Some(lc) = f.lc {
+                            match f.data {
+                                DmrData::Other(udmr::DataType::VoiceLcHeader) => {
+                                    assert_eq!(f.sync, udmr::Kind::MsData);
+                                    assert_eq!(f.slot, 0);
+                                    headers.push((f.cc, lc));
+                                }
+                                DmrData::Other(udmr::DataType::TerminatorWithLc) => {
+                                    assert_eq!(f.sync, udmr::Kind::MsData);
+                                    assert_eq!(f.slot, 0);
+                                    terms.push((f.cc, lc));
+                                }
+                                other => panic!("unexpected LC burst {other:?}"),
+                            }
+                        }
+                    }
+                });
+            }
+            assert_eq!(headers.len(), 1, "one Voice LC Header");
+            assert_eq!(headers[0], (cc, want_lc));
+            assert_eq!(voices.len(), 6, "six voice bursts A..F");
+            assert_eq!(ccs[0], 0, "burst A carries a sync, not an EMB");
+            assert!(ccs[1..].iter().all(|&c| c == cc), "bursts B..F carry CC in their EMB: {ccs:?}");
+            for b in 0..6 {
+                let mut want = [0u8; 27];
+                for i in 0..3 {
+                    want[i * 9..(i + 1) * 9].copy_from_slice(&frames[b * 3 + i]);
+                }
+                assert_eq!(voices[b], want, "burst {b} AMBE bytes");
+            }
+            assert_eq!(embedded, std::vec![want_lc], "the embedded LC decoded from bursts B..E");
+            assert_eq!(terms.len(), 1, "one Terminator with LC");
+            assert_eq!(terms[0], (cc, want_lc.terminator()));
+        }
+
+        run(true, 5, 2, 0x0012_3456, 0x00AB_CDEF);
+        run(false, 9, 1, 0x0000_0007, 0x0000_0042);
+    }
+
+    /// A call that ends with a partial burst: the missing frames are zero-padded to finish the burst, then the
+    /// Terminator with LC closes the transmission and `next_sample` returns None.  Before any frames are queued
+    /// the generator holds mid-scale after the header while waiting for voice.
+    #[test]
+    fn dmr_voice_generator_pads_a_partial_burst_and_closes_cleanly() {
+        let mut g = DmrVoiceGen::new(7, 0x42, true, 3, 1);
+        let frame = [0x11u8; 9];
+        // No frame yet: preamble and header are emitted, then the voice stage holds mid-scale (0).
+        let head = (DMR_PREAMBLE_SYMBOLS + DMR_VOICE_FRAME_SYMBOLS) * 10;
+        let mut seen_signal = false;
+        for _ in 0..head {
+            let s = g.next_sample().expect("preamble and header samples");
+            seen_signal |= s != 0;
+        }
+        assert!(seen_signal, "the preamble and header were transmitted");
+        for _ in 0..200 {
+            assert_eq!(g.next_sample(), Some(0), "waiting for voice frames");
+        }
+        // Four frames: one complete burst and one frame of the next, padded with zeros.
+        for i in 0..4 {
+            assert!(g.push_frame(&frame, i == 3));
+        }
+        assert!(!g.wants_frame());
+        let mut tail = Vec::new();
+        while let Some(s) = g.next_sample() {
+            tail.push(s);
+            assert!(tail.len() < 100_000, "generator did not stop");
+        }
+        // Two voice bursts plus the terminator, each 60 ms, then the modulator tail.
+        let syms = 3 * DMR_VOICE_FRAME_SYMBOLS;
+        assert_eq!(tail.len(), syms * 10 + 60);
     }
 
     /// Silence: a sender that has not been given a message, or an empty one, makes nothing.

@@ -26,12 +26,9 @@
 
 #define N AMBE_N
 #define NW 256
-#ifndef AMBE_FSH
-#define AMBE_FSH 1               /* the spectrum's FFT: 1024 points >> AMBE_FSH (512: as good, half the work) */
-#endif
 #define FSH AMBE_FSH
-#define NFFT (1024 >> FSH)
-#define NBINS (NFFT / 2 + 1)
+#define NFFT AMBE_NFFT
+#define NBINS AMBE_NBINS
 #define TSH (11 - FSH)           /* the window transform table has 2^(16 - TSH) points a bin */
 #define CENTER (-200)
 #define NI 301
@@ -102,8 +99,6 @@ static int32_t log2_u64(uint64_t v) /* Q12 */
 
 /* ---- input ---- */
 
-static uint32_t spec_e[NBINS + 1]; /* sum of |S|^2 over the bins below k (mod 2^32: a band's sum fits 32 bits) */
-
 static int32_t xin(const ambe_encoder *e, long a)
 {
     long i = a - (e->n_in - AMBE_ENC_HIST);
@@ -152,9 +147,9 @@ static AMBE_RAM void fft_half(int32_t *re, int32_t *im)
 /* the frame's spectrum: the 1024-point FFT of NW real samples as a 512-point complex one of the even and odd
    samples, X[k] = (Z[k] + Z*[512-k]) / 2 + e^(-j 2 pi k / 1024) (Z[k] - Z*[512-k]) / 2j; the window's linear phase
    taken out (x e^(j w (NW - 1) / 2)), scaled to 12 bits. S = sr + j si, true value S x 2^ex */
-static int spectrum(const ambe_encoder *e, long k, int16_t *sr, int16_t *si)
+static int spectrum(const ambe_encoder *e, ambe_work *w, long k, int16_t *sr, int16_t *si)
 {
-    int32_t *re = ambe_scratch, *im = ambe_scratch + NFFT / 2, *xr = im + NFFT / 2, *xi = xr + NBINS;
+    int32_t *re = w->scratch, *im = w->scratch + NFFT / 2, *xr = im + NFFT / 2, *xi = xr + NBINS;
     long a = N * k + CENTER - NW / 2;
     int32_t mean = 0, mx = 0, v[NW];
     for (int i = 0; i < NW; i++) {
@@ -192,7 +187,7 @@ static int spectrum(const ambe_encoder *e, long k, int16_t *sr, int16_t *si)
     for (int i = 0; i < NBINS; i++) {
         sr[i] = (int16_t)(h >= 0 ? xr[i] >> h : xr[i] << -h);
         si[i] = (int16_t)(h >= 0 ? xi[i] >> h : xi[i] << -h);
-        spec_e[i + 1] = spec_e[i] + (uint32_t)(sr[i] * sr[i] + si[i] * si[i]);
+        w->spec_e[i + 1] = w->spec_e[i] + (uint32_t)(sr[i] * sr[i] + si[i] * si[i]);
     }
     return h - g + 9 - FSH;
 }
@@ -222,13 +217,9 @@ static float frame_energy_db(const ambe_encoder *e, long k)
    transform W at the bin's distance from l w0 (real: spectrum() took out its phase), nr + j ni = sum W S,
    ww = sum W^2, en = sum |S|^2 and proj = |sum W S|^2 / ww, the energy the fitted sinusoid explains. */
 
-typedef struct {
-    uint32_t en[58], proj[58], ww[58];
-} fit_t;
+typedef ambe_fit fit_t;
 
 #define WINT AmbeWinTQ12
-
-static fit_t fit; /* the fit of the moment: each user is done with it before the next fit */
 
 static uint32_t projection(int32_t nr, int32_t ni, uint32_t ww)
 {
@@ -252,7 +243,7 @@ static uint32_t projection(int32_t nr, int32_t ni, uint32_t ww)
     return ex <= -32 ? 0 : q >> -ex;
 }
 
-static AMBE_RAM void harmonic_fit(const int16_t *sr, const int16_t *si, uint32_t wb, int L, fit_t *f)
+static AMBE_RAM void harmonic_fit(const int16_t *sr, const int16_t *si, uint32_t wb, int L, fit_t *f, const ambe_work *w)
 {
 #ifdef AMBE_PROFILE
     ambe_prof[16]++;         /* fits */
@@ -266,7 +257,7 @@ static AMBE_RAM void harmonic_fit(const int16_t *sr, const int16_t *si, uint32_t
         if (k1 > NBINS - 1) {
             k1 = NBINS - 1;
         }
-        uint32_t en = k1 >= k0 ? spec_e[k1 + 1] - spec_e[k0] : 0;
+        uint32_t en = k1 >= k0 ? w->spec_e[k1 + 1] - w->spec_e[k0] : 0;
         /* W at the nearest of 64 points a bin from l w0; a bin further is 64 points further. The bins of a
            harmonic are within w0 / 2 <= 27 bins: never past the table. */
         int kc = (int)(c >> 16), k = k0;
@@ -297,12 +288,12 @@ static uint32_t bins_of_period(float q) /* w0 = 2 pi / q in bins, Q16 */
 }
 
 /* sum(err) / sum(en) below REFINE_FMAX, Q16 */
-static int32_t fit_error(const int16_t *sr, const int16_t *si, float q)
+static int32_t fit_error(const int16_t *sr, const int16_t *si, ambe_work *w, float q)
 {
-    fit_t *f = &fit;
+    fit_t *f = &w->fit;
     int L = (int)(REFINE_FMAX / (8000.0f / q));
     L = L < 1 ? 1 : L;
-    PROF(5, harmonic_fit(sr, si, bins_of_period(q), L, f));
+    PROF(5, harmonic_fit(sr, si, bins_of_period(q), L, f, w));
     uint32_t t0_ = 0;
 #ifdef AMBE_PROFILE
     t0_ = ambe_now();
@@ -322,12 +313,13 @@ static int32_t fit_error(const int16_t *sr, const int16_t *si, float q)
 
 /* ---- pitch tracker (py Analyzer.E, track) ---- */
 
-static AMBE_RAM void compute_E(const ambe_encoder *e, long k, int32_t *E)
+static AMBE_RAM void compute_E(const ambe_encoder *e, ambe_work *w, long k, int32_t *E)
 {
     long a = N * k + CENTER - NI / 2;
-    int16_t *xs = (int16_t *)ambe_scratch, *ss = xs + NI, *y = ss + NI; /* 2 x 301 int16, y + 160 zeros */
-    int32_t *r = ambe_scratch + 540;                                     /* after them, 152 words */
-    int16_t *xw = (int16_t *)(ambe_scratch + 700);                       /* the input, 321 samples */
+    int32_t *scratch = w->scratch;
+    int16_t *xs = (int16_t *)scratch, *ss = xs + NI, *y = ss + NI; /* 2 x 301 int16, y + 160 zeros */
+    int32_t *r = scratch + 540;                                     /* after them, 152 words */
+    int16_t *xw = (int16_t *)(scratch + 700);                       /* the input, 321 samples */
     int32_t mx = 0;
     for (int i = 0; i < NI + 20; i++) {
         xw[i] = (int16_t)xin(e, a - 10 + i);
@@ -406,11 +398,11 @@ static AMBE_RAM void compute_E(const ambe_encoder *e, long k, int32_t *E)
 }
 
 /* E(P) of frame f, kept in slot f % 3 (the tracker wants frames k .. k + 2) */
-static const int32_t *E_of(ambe_encoder *e, long f)
+static const int32_t *E_of(ambe_encoder *e, ambe_work *w, long f)
 {
     int slot = (int)(f % 3);
     if (e->E_tag[slot] != f) {
-        PROF(6, compute_E(e, f, e->E[slot]));
+        PROF(6, compute_E(e, w, f, e->E[slot]));
         e->E_tag[slot] = f;
     }
     return e->E[slot];
@@ -473,10 +465,10 @@ static int ratio_le(int32_t c, int32_t cF, int num, int den)
     return (int64_t)c * den <= d * num;
 }
 
-static float track(ambe_encoder *e, long k)
+static float track(ambe_encoder *e, ambe_work *w, long k)
 {
-    const int32_t *E0 = E_of(e, k), *E1 = E_of(e, k + 1), *E2 = E_of(e, k + 2);
-    int32_t *c12 = ambe_scratch, *ceF = ambe_scratch + NP, *wk = ambe_scratch + 2 * NP; /* compute_E is done */
+    const int32_t *E0 = E_of(e, w, k), *E1 = E_of(e, w, k + 1), *E2 = E_of(e, w, k + 2);
+    int32_t *c12 = w->scratch, *ceF = w->scratch + NP, *wk = w->scratch + 2 * NP; /* compute_E is done */
     int i1 = e->hist_i[0];
     int32_t e1 = e->hist_e[0], e2 = e->hist_e[1];
     int iB;
@@ -524,14 +516,14 @@ static void tmin(int32_t *e, float *q, int32_t e2, float q2) /* tuple min of (e,
     }
 }
 
-static float refine(const int16_t *sr, const int16_t *si, float p, int32_t *err)
+static float refine(const int16_t *sr, const int16_t *si, ambe_work *w, float p, int32_t *err)
 {
     const float span = 0.03f;
     int32_t e = 0;
     float q = 0;
     for (int i = 0; i < 13; i++) {
         float qi = p * (1 - span) + (2 * p * span) * i / 12;
-        int32_t ei = fit_error(sr, si, qi);
+        int32_t ei = fit_error(sr, si, w, qi);
         if (i == 0) {
             e = ei;
             q = qi;
@@ -542,12 +534,12 @@ static float refine(const int16_t *sr, const int16_t *si, float p, int32_t *err)
     float step = 0.0025f * p;
     for (int it = 0; it < 4; it++) {
         float q0 = q;
-        int32_t em = fit_error(sr, si, q0 - step), ep = fit_error(sr, si, q0 + step);
+        int32_t em = fit_error(sr, si, w, q0 - step), ep = fit_error(sr, si, w, q0 + step);
         tmin(&e, &q, em, q0 - step);
         tmin(&e, &q, ep, q0 + step);
         step /= 2;
     }
-    int32_t el = fit_error(sr, si, q - step), er = fit_error(sr, si, q + step);
+    int32_t el = fit_error(sr, si, w, q - step), er = fit_error(sr, si, w, q + step);
     int32_t den = el - 2 * e + er;
     if (den > 0) {
         int32_t t = ((el - er) << 7) / den; /* 0.5 (el - er) / den, Q8 */
@@ -560,18 +552,18 @@ static float refine(const int16_t *sr, const int16_t *si, float p, int32_t *err)
 }
 
 /* -> w0 (rad / sample) */
-static float pitch(ambe_encoder *e, long k, const int16_t *sr, const int16_t *si)
+static float pitch(ambe_encoder *e, ambe_work *w, long k, const int16_t *sr, const int16_t *si)
 {
     float p;
-    PROF(4, p = track(e, k));
+    PROF(4, p = track(e, w, k));
     int32_t err;
-    float q = refine(sr, si, p, &err);
+    float q = refine(sr, si, w, p, &err);
     int periodic = err < SUBMULT_MAXERR;
     for (int m = 3; m >= 2 && periodic; m--) {
         float pm = q / m;
         if (pm >= 20) {
             int32_t ek;
-            float qk = refine(sr, si, pm, &ek);
+            float qk = refine(sr, si, w, pm, &ek);
             if (ek < err + SUBMULT_TOL) {
                 err = ek;
                 q = qk;
@@ -581,10 +573,10 @@ static float pitch(ambe_encoder *e, long k, const int16_t *sr, const int16_t *si
     }
     if (2 * q <= 100) {
         /* the second harmonic taken for the pitch: twice the period when its odd harmonics have energy */
-        fit_t *f = &fit;
+        fit_t *f = &w->fit;
         float h = 2 * q;
         int n = (int)(2000 / (8000 / h));
-        harmonic_fit(sr, si, bins_of_period(h), n, f);
+        harmonic_fit(sr, si, bins_of_period(h), n, f, w);
         int lmin = (int)(400 / (8000 / h)); /* harmonics from 400 Hz */
         if (lmin * (8000 / h) < 400) {
             lmin++;
@@ -640,39 +632,42 @@ static const rate_t RATE_DMR = {120, 32, 32, AmbeDgQ12, AmbePRBA24Q12, AmbePRBA5
                                 {AmbeHOCb5Q12, AmbeHOCb6Q12, AmbeHOCb7Q12, AmbeHOCb8Q12}, {32, 16, 16, 8}, {1, 1, 1, 1}};
 static const rate_t RATE_DSTAR = {126, 16, 64, DstarDgQ12, DstarPRBA24Q12, DstarPRBA58Q12,
                                   {DstarHOCb5Q12, DstarHOCb6Q12, DstarHOCb7Q12, DstarHOCb8Q12}, {16, 16, 16, 8}, {1, 1, 1, 2}};
-static const rate_t *rate = &RATE_DMR;
-static int dstar_rate; /* rate == &RATE_DSTAR */
-
-static float f0_of(int b0) /* cycles a sample */
+static const rate_t *rate_of(const ambe_work *w)
 {
-    return dstar_rate ? (float)DstarW0Q32[b0] * (1.0f / 4294967296.0f) : AmbeW0table[b0];
+    return w->dstar_rate ? &RATE_DSTAR : &RATE_DMR;
 }
 
-static uint32_t bins_q16(int b0) /* w0 in bins of the 1024-point FFT, Q16 */
+static float f0_of(const ambe_work *w, int b0) /* cycles a sample */
 {
-    return dstar_rate ? DstarW0Q32[b0] >> 6 : (uint32_t)AmbeW0BinsQ16[b0];
+    return w->dstar_rate ? (float)DstarW0Q32[b0] * (1.0f / 4294967296.0f) : AmbeW0table[b0];
 }
 
-static int L_of(int b0)
+static uint32_t bins_q16(const ambe_work *w, int b0) /* w0 in bins of the 1024-point FFT, Q16 */
 {
-    return dstar_rate ? DstarLtable[b0] : AmbeLtable[b0];
+    return w->dstar_rate ? DstarW0Q32[b0] >> 6 : (uint32_t)AmbeW0BinsQ16[b0];
 }
 
-static int vuv(int c, int j) /* voicing code c's decision for band j (0 .. 7) */
+static int L_of(const ambe_work *w, int b0)
 {
-    return dstar_rate ? (c >> (3 - (j >> 1))) & 1 : AmbeVuv[c][j];
+    return w->dstar_rate ? DstarLtable[b0] : AmbeLtable[b0];
+}
+
+static int vuv(const ambe_work *w, int c, int j) /* voicing code c's decision for band j (0 .. 7) */
+{
+    return w->dstar_rate ? (c >> (3 - (j >> 1))) & 1 : AmbeVuv[c][j];
 }
 
 /* ---- harmonics: voicing and amplitudes (py Analyzer.harmonics) ---- */
 
-static int nearest_b0(float w0)
+static int nearest_b0(const ambe_work *w, float w0)
 {
     /* the nearest in log frequency */
     float f = w0 / 6.2831853f;
     int best = 0;
     float bd = 0;
+    const rate_t *rate = rate_of(w);
     for (int i = 0; i < rate->nb0; i++) {
-        float fi = f0_of(i);
+        float fi = f0_of(w, i);
         float r = fi > f ? fi / f : f / fi;
         if (i == 0 || r < bd) {
             bd = r;
@@ -701,18 +696,18 @@ static int32_t log2_amp(const fit_t *f, int l, int ex, int voiced)
 }
 
 /* -> b0 of w0; voiced[1..L], log2a[1..L] (Q12), en[1..L] */
-static int harmonics(ambe_encoder *e, const int16_t *sr, const int16_t *si, int ex, float w0, float level,
+static int harmonics(ambe_encoder *e, ambe_work *w, const int16_t *sr, const int16_t *si, int ex, float w0, float level,
                      int *voiced, int32_t *log2a, uint32_t *en)
 {
-    fit_t *f = &fit;
-    int b0 = nearest_b0(w0);
-    float f0 = f0_of(b0);
-    int L = L_of(b0);
-    harmonic_fit(sr, si, bins_q16(b0) >> FSH, L, f);
+    fit_t *f = &w->fit;
+    int b0 = nearest_b0(w, w0);
+    float f0 = f0_of(w, b0);
+    int L = L_of(w, b0);
+    harmonic_fit(sr, si, bins_q16(w, b0) >> FSH, L, f, w);
     uint64_t e_b[9] = {0}, n_b[9] = {0};
     int band[58];
     for (int l = 1; l <= L; l++) {
-        band[l] = (int)((bins_q16(b0) * (uint32_t)l) >> 22); /* (int)(l 16 f0) */
+        band[l] = (int)((bins_q16(w, b0) * (uint32_t)l) >> 22); /* (int)(l 16 f0) */
         band[l] = band[l] > 8 ? 8 : band[l];
         e_b[band[l]] += f->en[l] - f->proj[l];
         n_b[band[l]] += f->en[l];
@@ -739,17 +734,17 @@ static int harmonics(ambe_encoder *e, const int16_t *sr, const int16_t *si, int 
     return b0;
 }
 
-static void noise_amplitudes(const int16_t *sr, const int16_t *si, int ex, int32_t *log2a)
+static void noise_amplitudes(ambe_work *w, const int16_t *sr, const int16_t *si, int ex, int32_t *log2a)
 {
-    harmonic_fit(sr, si, (32u << 16) >> FSH, 14, &fit); /* w0 = 2 pi / 32 */
+    harmonic_fit(sr, si, (32u << 16) >> FSH, 14, &w->fit, w); /* w0 = 2 pi / 32 */
     for (int l = 1; l <= 14; l++) {
-        log2a[l] = log2_amp(&fit, l, ex, 0);
+        log2a[l] = log2_amp(&w->fit, l, ex, 0);
     }
 }
 
 /* ---- quantizer (py Quantizer), Q12 ---- */
 
-static const short *hoc_table(int i, int c)
+static const short *hoc_table(const rate_t *rate, int i, int c)
 {
     return rate->hoc[i][c * rate->hoc_step[i]];
 }
@@ -858,7 +853,7 @@ static AMBE_RAM int32_t quad(int32_t G[4][4], const int32_t *g, const short *v, 
 
 /* v' G v - 2 v' g of every PRBA24 entry v (the candidates' ranking only): G and g to Q5, one dot product with the
    entry's products (Q12, made here: a table of them took 6 KB of RAM for 0.1 ms a frame); Q17 */
-static AMBE_RAM void prba24_errors(int32_t G[4][4], const int32_t *g, int32_t *e)
+static AMBE_RAM void prba24_errors(const rate_t *rate, int32_t G[4][4], const int32_t *g, int32_t *e)
 {
     int32_t q[9] = {G[0][0] >> 7, G[1][1] >> 7, G[2][2] >> 7, G[0][1] >> 6, G[0][2] >> 6, G[1][2] >> 6,
                     -(g[0] >> 6), -(g[1] >> 6), -(g[2] >> 6)};
@@ -893,9 +888,10 @@ static int32_t hoc_dot(const int32_t h[4], const short *v)
 
 /* PRBA and HOC by the weighted error of the reconstructed residual (py Quantizer._weighted), w_l = (M_l / max M)^0.5:
    b3 among its 32 best unweighted entries, b4 among its 16 best, every pair; then each block's HOC given the rest */
-static void weighted(int *b, const int32_t *r, const int32_t *log2ml, int L)
+static void weighted(ambe_work *work, int *b, const int32_t *r, const int32_t *log2ml, int L)
 {
-    recon_t *Rp = (recon_t *)ambe_scratch; /* 1372 words, then e24, e58 */
+    recon_t *Rp = (recon_t *)work->scratch; /* 1372 words, then e24, e58 */
+    const rate_t *rate = rate_of(work);
     PROF(9, recon_matrices(L, Rp));
 #define R (*Rp)
     int32_t mx = log2ml[1], rm = 0;
@@ -911,12 +907,12 @@ static void weighted(int *b, const int32_t *r, const int32_t *log2ml, int L)
         rc[l] = r[l + 1] - rm;
         target[l] = rc[l];
         for (int i = 0; i < 4; i++) {
-            target[l] -= hoc_dot(R.H[i][l], hoc_table(i, b[5 + i]));
+            target[l] -= hoc_dot(R.H[i][l], hoc_table(rate, i, b[5 + i]));
         }
     }
     int32_t G[4][4], g[4];
-    int32_t *e24 = ambe_scratch + 1376, *e58 = e24 + 512;
-    PROF(11, gram(NULL, R.A24, 3, target, L, G, g); prba24_errors(G, g, e24));
+    int32_t *e24 = work->scratch + 1376, *e58 = e24 + 512;
+    PROF(11, gram(NULL, R.A24, 3, target, L, G, g); prba24_errors(rate, G, g, e24));
     gram(NULL, R.A58, 4, target, L, G, g);
     for (int c = 0; c < 128; c++) {
         e58[c] = quad(G, g, rate->prba58[c], 4);
@@ -978,7 +974,7 @@ static void weighted(int *b, const int32_t *r, const int32_t *log2ml, int L)
             rest[l] = base[l];
             for (int m = 0; m < 4; m++) {
                 if (m != i) {
-                    rest[l] -= hoc_dot(R.H[m][l], hoc_table(m, b[5 + m]));
+                    rest[l] -= hoc_dot(R.H[m][l], hoc_table(rate, m, b[5 + m]));
                 }
             }
         }
@@ -986,7 +982,7 @@ static void weighted(int *b, const int32_t *r, const int32_t *log2ml, int L)
         gram(w, R.H[i], 4, rest, L, Gh, gh);
         int bc = -1;
         for (int c = 0; c < rate->hoc_n[i]; c++) {
-            int32_t q = quad(Gh, gh, hoc_table(i, c), 4);
+            int32_t q = quad(Gh, gh, hoc_table(rate, i, c), 4);
             if (bc < 0 || q < bv) {
                 bv = q;
                 bc = c;
@@ -998,9 +994,10 @@ static void weighted(int *b, const int32_t *r, const int32_t *log2ml, int L)
 }
 
 /* b0 given (124 for silence); voiced, log2ml (Q12), weight for harmonics 1..L -> 49 bits; updates the mirror */
-static void quantize(ambe_encoder *e, int b0, const int *vl, const int32_t *log2ml, const uint32_t *weight,
-                     uint8_t d49[49])
+static void quantize(ambe_encoder *e, ambe_work *w, int b0, const int *vl, const int32_t *log2ml,
+                     const uint32_t *weight, uint8_t d49[49])
 {
+    const rate_t *rate = rate_of(w);
     int b[9] = {0};
     int silence = b0 == 124;
     int L;
@@ -1009,16 +1006,16 @@ static void quantize(ambe_encoder *e, int b0, const int *vl, const int32_t *log2
         b[1] = 16;
         L = 14;
     } else {
-        L = L_of(b0);
+        L = L_of(w, b0);
         uint8_t jl[58];
         for (int l = 1; l <= L; l++) { /* (int)(l 16 f0) */
-            jl[l] = (uint8_t)((bins_q16(b0) * (uint32_t)l) >> 22);
+            jl[l] = (uint8_t)((bins_q16(w, b0) * (uint32_t)l) >> 22);
         }
         uint64_t best = 0;
         for (int c = 0; c < rate->nvuv; c++) {
             uint64_t s = 0;
             for (int l = 1; l <= L; l++) {
-                if (vuv(c, jl[l]) != vl[l]) {
+                if (vuv(w, c, jl[l]) != vl[l]) {
                     s += weight[l];
                 }
             }
@@ -1074,7 +1071,7 @@ static void quantize(ambe_encoder *e, int b0, const int *vl, const int32_t *log2
         }
         int32_t bv = 0;
         for (int c = 0; c < rate->hoc_n[i]; c++) {
-            const short *h = hoc_table(i, c);
+            const short *h = hoc_table(rate, i, c);
             int32_t d = 0;
             for (int t = 0; t < n; t++) {
                 int32_t x = (h[t] - C[2 + t]) >> 3;
@@ -1086,9 +1083,9 @@ static void quantize(ambe_encoder *e, int b0, const int *vl, const int32_t *log2
             }
         }
     }
-    PROF(7, weighted(b, r, log2ml, L));
+    PROF(7, weighted(w, b, r, log2ml, L));
     ambe_parms keep = *prev;
-    if (dstar_rate) {
+    if (w->dstar_rate) {
         ambe_dstar_pack_b(b, d49);
         PROF(12, ambe_dstar_decode_parms(d49, &e->qcur, prev));
     } else {
@@ -1131,10 +1128,10 @@ void ambe_enc_init_dstar(ambe_encoder *e)
 /* D-STAR's silence frame (JARL STD 7.0 6.6), as sent */
 static const uint8_t DSTAR_SILENCE[9] = {0x9E, 0x8D, 0x32, 0x88, 0x26, 0x1A, 0x3F, 0x61, 0xE8};
 
-int ambe_enc_frame(ambe_encoder *e, const int16_t in[AMBE_N], uint8_t out9[9])
+int ambe_enc_frame(ambe_encoder *e, ambe_work *w, const int16_t in[AMBE_N], uint8_t out9[9])
 {
-    rate = e->dstar ? &RATE_DSTAR : &RATE_DMR;
-    dstar_rate = e->dstar;
+    w->dstar_rate = e->dstar;
+    w->spec_e[0] = 0;
     memmove(e->x, e->x + N, sizeof(int16_t) * (AMBE_ENC_HIST - N));
     if (e->n_in == 0) {
         e->dc_x = in[0]; /* the DC there from the start: no step into the blocker */
@@ -1164,9 +1161,8 @@ int ambe_enc_frame(ambe_encoder *e, const int16_t in[AMBE_N], uint8_t out9[9])
     e->last_raw = raw;
     float level = edb - e->peak_db;
 
-    static int16_t sr[NBINS], si[NBINS];
     int ex;
-    PROF(0, ex = spectrum(e, k, sr, si));
+    PROF(0, ex = spectrum(e, w, k, w->sr, w->si));
     uint8_t d49[49];
     int32_t log2a[58];
     uint32_t en[58];
@@ -1174,9 +1170,9 @@ int ambe_enc_frame(ambe_encoder *e, const int16_t in[AMBE_N], uint8_t out9[9])
     if (speech) {
         float w0;
         int b0;
-        PROF(1, w0 = pitch(e, k, sr, si));
-        PROF(2, b0 = harmonics(e, sr, si, ex, w0, level, voiced, log2a, en));
-        PROF(3, quantize(e, b0, voiced, log2a, en, d49));
+        PROF(1, w0 = pitch(e, w, k, w->sr, w->si));
+        PROF(2, b0 = harmonics(e, w, w->sr, w->si, ex, w0, level, voiced, log2a, en));
+        PROF(3, quantize(e, w, b0, voiced, log2a, en, d49));
     } else if (e->dstar) { /* no silence code in D-STAR's AMBE: its standard silence frame (the mirror decodes it) */
         memcpy(out9, DSTAR_SILENCE, 9);
         ambe_dstar_decode_frame(out9, d49);
@@ -1184,8 +1180,8 @@ int ambe_enc_frame(ambe_encoder *e, const int16_t in[AMBE_N], uint8_t out9[9])
         e->qprev = e->qcur;
         return 1;
     } else {
-        noise_amplitudes(sr, si, ex, log2a);
-        quantize(e, 124, NULL, log2a, NULL, d49);
+        noise_amplitudes(w, w->sr, w->si, ex, log2a);
+        quantize(e, w, 124, NULL, log2a, NULL, d49);
     }
     if (e->dstar) {
         ambe_dstar_encode_frame(d49, out9);

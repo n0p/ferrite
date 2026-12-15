@@ -37,7 +37,6 @@ const FIXED_SYMBOLS: &[&str] = &[
     "ambe_dstar_decode_frame",
     "ambe_dstar_pack_b",
     "ambe_dstar_decode_parms",
-    "ambe_scratch",
     "AmbeW0table",
     "AmbeLtable",
     "AmbeVuv",
@@ -200,12 +199,12 @@ fn main() {
     args.extend(objects.iter().map(|p| p.to_string_lossy().into_owned()));
     run(ar, &args);
 
-    // sizeof(ambe_encoder) for this target, parsed from an object symbol size
-    // (we can't run a thumb probe here).
+    // sizeof(ambe_encoder) and sizeof(ambe_work) for this target, parsed from
+    // object symbol sizes (we can't run a thumb probe here).
     let probe_c = out.join("uambe_probe.c");
     fs::write(
         &probe_c,
-        "#include \"ambe.h\"\nchar uambe_state_probe[sizeof(ambe_encoder)];\n",
+        "#include \"ambe.h\"\nchar uambe_state_probe[sizeof(ambe_encoder)];\nchar uambe_work_probe[sizeof(ambe_work)];\n",
     )
     .unwrap();
     let probe_o = out.join("uambe_probe.o");
@@ -213,20 +212,25 @@ fn main() {
     let syms = run(
         nm,
         &[
-            "-S".into(),
+            "--print-size".into(),
             "--defined-only".into(),
             probe_o.to_string_lossy().into_owned(),
         ],
     );
-    let size = syms
-        .lines()
-        .find(|l| l.ends_with(" uambe_state_probe"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|h| usize::from_str_radix(h, 16).ok())
-        .unwrap_or_else(|| panic!("could not read sizeof(ambe_encoder) from:\n{syms}"));
+    let size_of = |sym: &str| -> usize {
+        syms.lines()
+            .find(|l| l.ends_with(&format!(" {sym}")))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .unwrap_or_else(|| panic!("could not read sizeof({sym}) from:\n{syms}"))
+    };
+    let size = size_of("uambe_state_probe");
+    let work = size_of("uambe_work_probe");
     fs::write(
         out.join("state_size.rs"),
-        format!("pub const STATE_BYTES: usize = {size};\n"),
+        format!(
+            "pub const STATE_BYTES: usize = {size};\npub const WORK_BYTES: usize = {work};\n"
+        ),
     )
     .unwrap();
 

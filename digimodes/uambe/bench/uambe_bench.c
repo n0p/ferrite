@@ -14,6 +14,7 @@
 #endif
 
 static ambe_encoder enc;
+static ambe_work enc_work;
 static int16_t frames[12][AMBE_N];
 static volatile int sink;
 
@@ -59,9 +60,9 @@ void _start(void)
     ambe_enc_init(&enc);
     uint8_t out[9];
     /* Look-ahead pre-roll: the first call only buffers and returns 0. */
-    ambe_enc_frame(&enc, frames[0], out);
+    ambe_enc_frame(&enc, &enc_work, frames[0], out);
     for (int n = 0; n < NF; n++) {
-        int got = ambe_enc_frame(&enc, frames[(n + 1) % 12], out);
+        int got = ambe_enc_frame(&enc, &enc_work, frames[(n + 1) % 12], out);
         sink += got + out[0];
     }
     sys_exit(0);
