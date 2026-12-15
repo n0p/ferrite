@@ -275,7 +275,8 @@ pub enum DmrData {
         group: bool,
         text: SmsText,
     },
-    /// A voice burst: a call is up (its vocoder is not this crate's business).
+    /// A voice burst: a call is up (its vocoder is not this crate's business). Under `voice` (or in tests) the
+    /// burst's 216 vocoder bits are carried in [`DmrFrame::voice`].
     Voice,
     /// A data burst of a type this receiver does not read yet.
     Other(udmr::DataType),
@@ -297,6 +298,10 @@ pub struct DmrFrame {
     pub sync_errors: u8,
     /// The mean confidence of the burst's soft bits, 0 to 255.
     pub confidence: u8,
+    /// Voice branch: a voice burst's 216 vocoder bits, VS(215) first (ETSI TS 102 361-1 §6.1): three contiguous
+    /// 72-bit AMBE+2 frames, 27 bytes. None for a data or control burst.
+    #[cfg(any(feature = "voice", test))]
+    pub voice: Option<[u8; udmr::ambe::BURST_BYTES]>,
 }
 
 /// The two soft bits a 4FSK symbol carries, the dibit's first bit first: positive a one, negative a zero, the
@@ -440,6 +445,24 @@ struct DmrLayer {
     /// Bursts handed over, and bursts whose sync was heard but did not decode.
     frames: u32,
     missed: u32,
+    /// Voice branch: the voice superframe in progress (ETSI TS 102 361-1 §5.1.2.1: after burst A's voice sync,
+    /// bursts B to F carry embedded signalling at 60 ms slots on the same TDMA channel).
+    #[cfg(any(feature = "voice", test))]
+    voice: Option<VoiceTrack>,
+}
+
+/// Voice branch: where the next embedded-signalling voice burst of a superframe will start.
+#[cfg(any(feature = "voice", test))]
+#[derive(Clone, Copy)]
+struct VoiceTrack {
+    /// Voice sync kind heard at burst A (BS or MS): its outbound slot has a CACH, a mobile burst does not.
+    kind: udmr::sync::Kind,
+    /// Polarity the burst A sync was read in.
+    inverted: bool,
+    /// Superframe burst index awaited: 1..=5 for B..F.
+    phase: u8,
+    /// Absolute dibit index of that slot's first dibit.
+    next_at: u32,
 }
 
 /// One slot's bits being collected, after its sync said where the slot starts.
@@ -452,6 +475,12 @@ struct Want {
     sync_errors: u8,
     /// The stream arrived inverted (every dibit `d + 2 mod 4`): complemented as the bits go in.
     inverted: bool,
+    /// Voice branch: collected from the superframe after burst A (embedded signalling, no sync in its centre).
+    #[cfg(any(feature = "voice", test))]
+    embedded: bool,
+    /// Voice branch: absolute dibit index of the slot's first dibit (stream position).
+    #[cfg(any(feature = "voice", test))]
+    start: u32,
 }
 
 impl Want {
@@ -486,6 +515,8 @@ impl DmrRx {
                 sure: 0,
                 frames: 0,
                 missed: 0,
+                #[cfg(any(feature = "voice", test))]
+                voice: None,
             },
         }
     }
@@ -733,6 +764,25 @@ impl DmrLayer {
         self.at = self.at.wrapping_add(1) & ((RING - 1) as u8);
         self.dibits = self.dibits.saturating_add(1);
         let hit = self.det.push(first > 0).or_else(|| self.det.push(second > 0));
+        #[cfg(any(feature = "voice", test))]
+        let voice_due = self.want.is_none()
+            && self.voice.is_some_and(|v| v.next_at == self.dibits.wrapping_sub(1));
+        #[cfg(any(feature = "voice", test))]
+        if voice_due {
+            let v = self.voice.expect("a voice superframe in progress");
+            let total = if v.kind.is_outbound() { udmr::SLOT_BITS as u16 } else { udmr::BURST_BITS as u16 };
+            self.want = Some(Want {
+                b: [0; udmr::SLOT_BYTES],
+                have: 0,
+                total,
+                kind: v.kind,
+                sync_errors: 0,
+                inverted: v.inverted,
+                embedded: true,
+                start: v.next_at,
+            });
+            self.sure = 0;
+        }
         if let Some(w) = &mut self.want {
             w.push(d);
             self.sure += first.unsigned_abs() as u32 + second.unsigned_abs() as u32;
@@ -765,7 +815,18 @@ impl DmrLayer {
         if hit.at < back || (self.dibits as u64) < sync + 24 {
             return; // the slot's start is older than the ring (the capture began inside it)
         }
-        let mut w = Want { b: [0; udmr::SLOT_BYTES], have: 0, total, kind: hit.kind, sync_errors: hit.errors, inverted: hit.inverted };
+        let mut w = Want {
+            b: [0; udmr::SLOT_BYTES],
+            have: 0,
+            total,
+            kind: hit.kind,
+            sync_errors: hit.errors,
+            inverted: hit.inverted,
+            #[cfg(any(feature = "voice", test))]
+            embedded: false,
+            #[cfg(any(feature = "voice", test))]
+            start: (sync - back / 2) as u32,
+        };
         let mut sure = 0u32;
         for j in (sync - back / 2)..(sync + 24) {
             let (d, c) = self.get(j as u32);
@@ -779,6 +840,8 @@ impl DmrLayer {
     /// A slot's bits are all in: the CACH's channel and the burst, then what the burst carries.
     #[inline(never)]
     fn slot(&mut self, w: &Want, confidence: u8, found: &mut impl FnMut(Found)) {
+        #[cfg(any(feature = "voice", test))]
+        self.advance_voice(w);
         if w.total as usize == udmr::SLOT_BITS {
             let Ok((slot, fixed)) = udmr::OutboundSlot::parse(udmr::Bits::new(&w.b, udmr::SLOT_BITS)) else {
                 self.missed += 1;
@@ -798,12 +861,67 @@ impl DmrLayer {
         }
     }
 
+    /// Voice branch: a voice slot ended; schedule the next superframe burst (B..F, then wait for the next A sync).
+    /// ETSI TS 102 361-1 §5.1.2.1: one burst per 60 ms TDMA frame on the same channel, 288 dibits after the last
+    /// slot's start (144 dibits per outbound slot or burst+guard, two slots per frame).
+    #[cfg(any(feature = "voice", test))]
+    fn advance_voice(&mut self, w: &Want) {
+        if !w.kind.is_voice() {
+            return;
+        }
+        if !w.embedded {
+            self.voice = Some(VoiceTrack {
+                kind: w.kind,
+                inverted: w.inverted,
+                phase: 1,
+                next_at: w.start.wrapping_add(288),
+            });
+        } else if let Some(t) = self.voice {
+            self.voice = if t.phase >= 5 {
+                None
+            } else {
+                Some(VoiceTrack { phase: t.phase + 1, next_at: w.start.wrapping_add(288), ..t })
+            };
+        }
+    }
+
     /// One burst: its colour code and data type from the Slot Type, then the payload's own check.
     #[inline(never)]
     fn burst(&mut self, b: &udmr::Burst, slot: u8, fixed: u8, w: &Want, confidence: u8, found: &mut impl FnMut(Found)) {
-        let mut f = DmrFrame { sync: w.kind, cc: 0, slot, data: DmrData::Voice, fixed, sync_errors: w.sync_errors, confidence };
+        let mut f = DmrFrame {
+            sync: w.kind,
+            cc: 0,
+            slot,
+            data: DmrData::Voice,
+            fixed,
+            sync_errors: w.sync_errors,
+            confidence,
+            #[cfg(any(feature = "voice", test))]
+            voice: None,
+        };
         if w.kind.is_voice() {
             // A voice burst: the call is up, and its colour code is the EMB's.
+            #[cfg(any(feature = "voice", test))]
+            {
+                if w.embedded {
+                    // Bursts B..F carry embedded signalling where burst A has its voice sync. A sync pattern in
+                    // this burst's centre means a data burst took the slot (end of call): refuse it.
+                    if b.shape(2).is_some() {
+                        self.missed += 1;
+                        return;
+                    }
+                    if let Ok((emb, e)) = b.emb() {
+                        f.cc = emb.cc;
+                        f.fixed = f.fixed.saturating_add(e);
+                    }
+                } else if let Ok((emb, e)) = b.emb() {
+                    f.cc = emb.cc;
+                    f.fixed = f.fixed.saturating_add(e);
+                }
+                let v = b.vocoder();
+                f.voice = Some(*v.raw());
+            }
+            #[cfg(not(any(feature = "voice", test)))]
             if let Ok((emb, e)) = b.emb() {
                 f.cc = emb.cc;
                 f.fixed = f.fixed.saturating_add(e);

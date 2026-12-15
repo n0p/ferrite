@@ -19,6 +19,7 @@
 //! - [`rs`]: the Reed-Solomon (12,9) code over GF(2^8) behind a link control's 24-bit checksum.
 //! - [`crc`]: the CRC-CCITT and CRC-8 checks DMR uses.
 //! - [`burst`]: voice and data bursts assembled and taken apart, with sync, EMB and CACH where they belong.
+//! - [`ambe`]: the AMBE+2 channel frames in a voice burst's 216 vocoder bits, 72 bits each back to 49 vocoder bits.
 //! - [`csbk`]: control signalling blocks — unit-to-unit (P2P), broadcast, preamble, NACK — with CRC and colour code.
 //! - [`shortdata`]: UDT short data (SMS): header, payload, CRC and a simple text codec.
 //!
@@ -40,6 +41,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod ambe;
 pub mod bits;
 pub mod blocks;
 pub mod bptc;

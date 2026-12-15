@@ -13,7 +13,7 @@ description = "Ferrite's logic, apart from any hardware: messages between tasks,
 bench = []
 # Private experimental voice branch: M17 voice payloads in the decoder's findings
 # and the Codec 2 3200 PCM path (`voice`).  Propagated by the firmware's `voice`.
-voice = ["dep:ucodec2"]
+voice = ["dep:ucodec2", "dep:umbelib"]
 # TERM-38.1: the bench tests no tool calls (`fsk`, `synthfsk`): their requests and answers. Off in the
 # tx-bench image (it has to fit in 948 KB, ferrite#523); on in the simulator's bench build and the host tests.
 bench-extra = ["bench"]
@@ -31,10 +31,13 @@ um17 = { path = "../../digimodes/um17" }
 udmr = { path = "../../digimodes/udmr" }
 # The private experimental voice branch's Codec 2 3200 crate (LGPL-2.1, not distributed), off without `voice`.
 ucodec2 = { path = "../../digimodes/ucodec2", optional = true }
+# The AMBE 2450 decoder (mbelib 1.3.0, ISC) for DMR voice receive, off without `voice`.
+umbelib = { path = "../../digimodes/umbelib", optional = true }
 
 [dev-dependencies]
 # Host tests of the PCM path decode synthetic voice frames even without the `voice` feature.
 ucodec2 = { path = "../../digimodes/ucodec2" }
+umbelib = { path = "../../digimodes/umbelib" }
 ferrite-fuzzkit.workspace = true
 miniz_oxide = "0.8"
 # SAT-4: the f64 SGP4 reference our f32 port is checked against, and its OMM reader.

@@ -21,6 +21,10 @@ pub const SAMPLES: usize = 160;
 pub const BYTES: usize = 8;
 /// Samples in one M17 voice stream payload (two 20 ms frames).
 pub const PAYLOAD_SAMPLES: usize = 2 * SAMPLES;
+/// Bytes in one DMR voice burst's 216-bit vocoder socket (three 72-bit AMBE+2 frames).
+pub const DMR_BYTES: usize = udmr::ambe::BURST_BYTES;
+/// Samples one DMR voice burst decodes to (three 20 ms frames, 60 ms at 8 kHz).
+pub const DMR_SAMPLES: usize = udmr::ambe::FRAMES_PER_BURST * SAMPLES;
 /// M17 stream DATA TYPE `voice + data` (M17 spec Part I §2.7): the first 8 payload bytes are one Codec 2 frame,
 /// the other 8 bytes are data.
 pub const M17_DATA_TYPE_VOICE_DATA: u8 = 3;
@@ -289,6 +293,24 @@ pub fn decode_payload(
         n += SAMPLES;
     }
     n
+}
+
+/// Decode one DMR voice burst's 216 vocoder bits (27 bytes, three contiguous 72-bit AMBE+2 frames, VS(215)
+/// first) into 480 samples at 8 kHz: FEC 72->49 per frame (ETSI TS 102 361-1 §6.1 layout, AMBE 3600x2450
+/// channel coding in `udmr::ambe`) through `umbelib::Ambe2450::decode`, three 20 ms frames = 60 ms.
+#[cfg(any(feature = "voice", test))]
+pub fn decode_dmr_burst(
+    decoder: &mut umbelib::Ambe2450,
+    payload: &[u8; DMR_BYTES],
+    out: &mut [i16; DMR_SAMPLES],
+) -> usize {
+    let (frames, _errs) = udmr::ambe::decode_burst(payload);
+    for (i, bits) in frames.iter().enumerate() {
+        let mut pcm = [0i16; SAMPLES];
+        decoder.decode(bits, &mut pcm);
+        out[i * SAMPLES..(i + 1) * SAMPLES].copy_from_slice(&pcm);
+    }
+    DMR_SAMPLES
 }
 
 /// Microphone capture decimation: ADC1's PA2 samples at 48 kHz down to Codec 2's

@@ -439,6 +439,7 @@ dependencies = [
  "udsc",
  "udsp",
  "um17",
+ "umbelib",
  "upocsag",
  "usstv",
 ]
