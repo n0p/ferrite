@@ -193,6 +193,7 @@ macro_rules! settings_fields {
             decode_log, sq_soft, tracker, kiss_via, mic_v2, pocsag_fast, acars_freq, resume_tool,
             theme_color, air_freq, email_more, permit_on, permit_hz, permit_ms, ptt_b, dim, dim_off,
             tx_hpf, preemph, rx_hpf, deemph, dmr_id, dmr_cc, dmr_ts, dmr_tg, m17_dst,
+            dmr_to_kind, dmr_to_idx,
         } }
     };
 }
@@ -426,6 +427,13 @@ pub(crate) const KEYS_DIM_AF_BYTES: usize = 7;
 /// to a version before them cuts these too.
 #[cfg(test)]
 pub(crate) const DMR_M17_BYTES: usize = 4 + 1 + 1 + 4 + 10;
+/// The DMR quick target's bytes at the settings record's end (kind and contact index; its ID is `dmr_tg`): after
+/// DMR and M17's.
+#[cfg(test)]
+pub(crate) const DMR_TARGET_BYTES: usize = 1 + 1;
+/// Everything the digital modes added at the record's end, for tests that cut a record to a version before them.
+#[cfg(test)]
+pub(crate) const DIGI_TAIL_BYTES: usize = DMR_M17_BYTES + DMR_TARGET_BYTES;
 
 /// The format of [`App::save_state`]; a reader of a different one keeps the defaults. 2 (decision 333): a slot's
 /// zone is 2 bytes; version 1's one byte (255 no zone, 254 Local) still reads, so a settings record copied over
@@ -652,6 +660,8 @@ mod tests {
             dmr_ts: 2,
             dmr_tg: 0x00FF_FFFE,
             m17_dst: Text(*b"WIDE1\0\0\0\0\0"),
+            dmr_to_kind: 2,
+            dmr_to_idx: 7,
             ..plain
         };
         let (mut full, mut base) = (Vec2(std::vec::Vec::new()), Vec2(std::vec::Vec::new()));
@@ -660,7 +670,7 @@ mod tests {
         assert_eq!(full.0.len(), base.0.len(), "a fixed width, whatever the values");
         assert_eq!(
             full.0.iter().zip(&base.0).position(|(x, y)| x != y),
-            Some(full.0.len() - DMR_M17_BYTES),
+            Some(full.0.len() - DIGI_TAIL_BYTES),
             "the digital modes' bytes start at the record's end"
         );
         let mut b = Settings::DEFAULT;
@@ -668,24 +678,33 @@ mod tests {
         assert_eq!(b, a, "saved and loaded");
         // v0.9.14's record, cut to its length: the settings it holds load whole, the new fields at their defaults.
         let mut c = Settings::DEFAULT;
-        c.load(&mut SliceSource(&full.0[..full.0.len() - DMR_M17_BYTES]));
+        c.load(&mut SliceSource(&full.0[..full.0.len() - DIGI_TAIL_BYTES]));
         assert_eq!(c, plain, "an old record loads whole");
         assert_eq!(
-            (c.dmr_id, c.dmr_cc, c.dmr_ts, c.dmr_tg, c.m17_dst.is_empty()),
-            (0, 1, 1, 1, true),
+            (c.dmr_id, c.dmr_cc, c.dmr_ts, c.dmr_tg, c.m17_dst.is_empty(), c.dmr_to_kind, c.dmr_to_idx),
+            (0, 1, 1, 1, true, 0, 0xFF),
             "the new fields' defaults"
         );
         // A record cut inside the block loads each field whole or not at all (all a field's bytes are taken or
         // none): with M17's ten bytes gone, the four before it load as saved; one byte further in, the talkgroup's
         // last byte is gone too, so it keeps its default.
         let mut d = Settings::DEFAULT;
-        d.load(&mut SliceSource(&full.0[..full.0.len() - 10]));
+        d.load(&mut SliceSource(&full.0[..full.0.len() - DMR_TARGET_BYTES - 10]));
         assert_eq!((d.dmr_id, d.dmr_cc, d.dmr_ts, d.dmr_tg), (a.dmr_id, a.dmr_cc, a.dmr_ts, a.dmr_tg), "all four whole");
         assert!(d.m17_dst.is_empty(), "M17's destination: none of its ten bytes in the record");
+        assert_eq!((d.dmr_to_kind, d.dmr_to_idx), (0, 0xFF), "the quick target after it: gone");
         let mut e = Settings::DEFAULT;
-        e.load(&mut SliceSource(&full.0[..full.0.len() - 11]));
+        e.load(&mut SliceSource(&full.0[..full.0.len() - DMR_TARGET_BYTES - 11]));
         assert_eq!(e.dmr_tg, Settings::DEFAULT.dmr_tg, "three of the talkgroup's four bytes: not loaded");
         assert_eq!((e.dmr_id, e.dmr_cc, e.dmr_ts), (a.dmr_id, a.dmr_cc, a.dmr_ts), "the fields before it, whole");
+        // The quick target's own fields read back whole, and a record cut inside them keeps their defaults.
+        let mut t = Settings::DEFAULT;
+        t.load(&mut SliceSource(&full.0[..full.0.len() - 1]));
+        assert_eq!(t.dmr_to_kind, a.dmr_to_kind, "kind whole");
+        assert_eq!(t.dmr_to_idx, 0xFF, "the index cut one byte short: default");
+        let mut u = Settings::DEFAULT;
+        u.load(&mut SliceSource(&full.0[..full.0.len() - 2]));
+        assert_eq!((u.dmr_to_kind, u.dmr_to_idx), (0, 0xFF), "both gone: defaults");
     }
 
     /// DMR's colour code and timeslot are checked at load (a damaged record's): past 15, and outside 1-2, they read
@@ -766,7 +785,7 @@ mod tests {
     /// display (VFO-18.3); then the e-mail's characters 21 to 40 (SETUP-11, ferrite#378); then 0 7 5 7's talk
     /// permit (TONE-21); then PTT B, Dim and the audio filters (KEY-7.7, DISP-15.8, SND-15); then the DMR and M17
     /// settings, last.
-    const AFTER_SPARE: usize = 28 + EMAIL_MORE + PERMIT_BYTES + KEYS_DIM_AF_BYTES + DMR_M17_BYTES;
+    const AFTER_SPARE: usize = 28 + EMAIL_MORE + PERMIT_BYTES + KEYS_DIM_AF_BYTES + DIGI_TAIL_BYTES;
 
     /// The bytes of the e-mail's rest at the record's end (SETUP-11, ferrite#378).
     const EMAIL_MORE: usize = 20;
@@ -782,7 +801,7 @@ mod tests {
         a.set_owner_line(2, b"va7fer@example.org12"); // 20: the most a 0.9.9 radio held
         let mut v = Vec2(std::vec::Vec::new());
         a.save(&mut v);
-        let old = &v.0[..v.0.len() - DMR_M17_BYTES - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES]; // as the firmware before this saved it
+        let old = &v.0[..v.0.len() - DIGI_TAIL_BYTES - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES]; // as the firmware before this saved it
         let mut b = Settings::DEFAULT;
         b.load(&mut SliceSource(old));
         assert_eq!(b, a, "the old record's card loads unchanged");
@@ -826,7 +845,7 @@ mod tests {
         b.load(&mut SliceSource(&v.0));
         assert_eq!((b.tracker, b.kiss_via, b.aprs_select()), (true, 1, 1));
         let mut old = Settings::DEFAULT;
-        old.load(&mut SliceSource(&v.0[..v.0.len() - DMR_M17_BYTES - 8 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // 0.9.5's: no Tracker, KISS port, 0.9.6 mark, 0 4 2 5, ACARS frequency, tool, colour, airband display, e-mail's rest or talk permit
+        old.load(&mut SliceSource(&v.0[..v.0.len() - DIGI_TAIL_BYTES - 8 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // 0.9.5's: no Tracker, KISS port, 0.9.6 mark, 0 4 2 5, ACARS frequency, tool, colour, airband display, e-mail's rest or talk permit
         assert_eq!((old.tracker, old.kiss_via, old.aprs_select()), (false, 2, 0));
     }
 
@@ -894,7 +913,7 @@ mod tests {
         b.load(&mut SliceSource(&v.0));
         assert!(b.air_freq, "saved and loaded");
         let mut old = Settings::DEFAULT;
-        old.load(&mut SliceSource(&v.0[..v.0.len() - DMR_M17_BYTES - 1 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // before 0 7 3 4's byte
+        old.load(&mut SliceSource(&v.0[..v.0.len() - DIGI_TAIL_BYTES - 1 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // before 0 7 3 4's byte
         assert!(!old.air_freq, "an older record shows the channel names");
         assert_eq!(old.theme_color, 2, "the settings before it load as saved");
     }
@@ -909,11 +928,11 @@ mod tests {
         b.load(&mut SliceSource(&v.0));
         assert_eq!((b.theme, b.theme_color), (ferrite_ui::theme::COLOR, 5), "saved and loaded");
         let mut old = Settings { theme_color: 3, ..Settings::DEFAULT };
-        old.load(&mut SliceSource(&v.0[..v.0.len() - DMR_M17_BYTES - 2 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // before 0 7 1 2's byte
+        old.load(&mut SliceSource(&v.0[..v.0.len() - DIGI_TAIL_BYTES - 2 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // before 0 7 1 2's byte
         assert_eq!(old.theme_color, 3, "an older record leaves the colour as it was (Phosphor, the default, at power-on)");
         assert_eq!(old.theme, ferrite_ui::theme::COLOR, "the settings before it load as saved");
         let mut fresh = Settings::DEFAULT;
-        fresh.load(&mut SliceSource(&v.0[..v.0.len() - DMR_M17_BYTES - 2 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES]));
+        fresh.load(&mut SliceSource(&v.0[..v.0.len() - DIGI_TAIL_BYTES - 2 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES]));
         assert_eq!(fresh.theme_color, 0, "from the defaults: Phosphor");
         let mut b = Settings { theme_color: crate::settings::COLORS.len() as u8, ..Settings::DEFAULT };
         b.sanitize();
@@ -931,7 +950,7 @@ mod tests {
             a.save(&mut v);
             let mut b = Settings::DEFAULT;
             b.mic_v2 = false; // as the store's loader sets it
-            b.load(&mut SliceSource(&v.0[..v.0.len() - DMR_M17_BYTES - 6 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // before `mic_v2`, 0 4 2 5's speed, the ACARS frequency, the resumed tool, the colour, the airband display, the e-mail's rest and the talk permit or talk permit
+            b.load(&mut SliceSource(&v.0[..v.0.len() - DIGI_TAIL_BYTES - 6 - EMAIL_MORE - PERMIT_BYTES - KEYS_DIM_AF_BYTES])); // before `mic_v2`, 0 4 2 5's speed, the ACARS frequency, the resumed tool, the colour, the airband display, the e-mail's rest and the talk permit or talk permit
             b.mic_upgrade();
             assert_eq!((b.mic_gain, b.mic_v2), (want, true), "old record at {stored}");
         }

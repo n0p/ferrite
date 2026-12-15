@@ -1,4 +1,4 @@
-//! DMR (MENU 0 3 10; chapter 28b, DMR-1, DMR-2; B28): the last burst the Tier II decoder heard — its colour
+//! DMR (MENU 0 3 9 2; chapter 28b, DMR-1, DMR-2; B28): the last burst the Tier II decoder heard — its colour
 //! code, timeslot, talkgroup or contact, the source subscriber ID, what kind it was, how sure the bits were, how
 //! many were put right and how long ago — and the settings page behind it (D26: the ID, colour code, timeslot and
 //! talkgroup a channel works with).
@@ -17,7 +17,7 @@ use super::table::{Ctx, Table, Val};
 use super::{Cx, Hints, View};
 use crate::chan::ChannelStore;
 use crate::data::Op;
-use crate::dmr::DmrChannel;
+use crate::dmr::{DmrChannel, DmrContact, DMR_CONTACTS};
 use crate::hints;
 use crate::keys::{KeyEvent, Press};
 use crate::settings::Settings;
@@ -36,13 +36,75 @@ use ufmt::uwrite;
 pub struct Dmr;
 
 /// The channel's or the radio's DMR values the card shows before a burst is heard: the active slot's channel
-/// entry when it has one, else the radio's defaults.
+/// entry when it has one, else the radio's defaults; a quick-menu target overrides the talkgroup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DmrDef {
     cc: u8,
     ts: u8,
     tg: u32,
     channel: bool,
+    selected: bool,
+    kind: u8,
+    name: Buf<16>,
+}
+
+/// DMR quick-menu target kinds (chapter 28b): none, talkgroup, contact, typed ID.
+pub(crate) const TO_NONE: u8 = 0;
+pub(crate) const TO_TG: u8 = 1;
+pub(crate) const TO_CONTACT: u8 = 2;
+pub(crate) const TO_ID: u8 = 3;
+
+/// The quick target's label without a store to look its name up: `TG <id>` or `ID <id>`.
+pub(crate) fn target_write(s: &Settings, b: &mut Buf<24>) -> bool {
+    target_for(s, None, b)
+}
+
+/// The quick target's label, with a store to read the chosen DMR_CONTACT's name: the name when it has one,
+/// else `TG <id>` or `ID <id>`. False when none is chosen.
+pub(crate) fn target_write_store(s: &Settings, store: &impl ChannelStore, b: &mut Buf<24>) -> bool {
+    target_for(s, Some(store.data()), b)
+}
+
+fn target_for(s: &Settings, data: Option<&dyn crate::data::Data>, b: &mut Buf<24>) -> bool {
+    b.clear();
+    if s.dmr_to_kind == TO_NONE {
+        return false;
+    }
+    if let Some(data) = data.filter(|_| s.dmr_to_idx < 0xFF && (s.dmr_to_idx as u16) < crate::dmr::DMR_CONTACTS) {
+        if let Some(c) = data.dmr_contact(s.dmr_to_idx) {
+            if c.id == s.dmr_tg && !c.name.is_empty() {
+                b.set(c.name.as_bytes());
+                return true;
+            }
+        }
+    }
+    b.push(if s.dmr_to_kind == TO_TG { b"TG ".as_slice() } else { b"ID " });
+    let _ = uwrite!(b, "{}", s.dmr_tg);
+    true
+}
+
+/// A DMR_CONTACT as the quick target: its kind, index and ID (in `dmr_tg`).
+pub(crate) fn set_target_contact(s: &mut Settings, c: &DmrContact, idx: u16) {
+    s.dmr_to_kind = if c.kind == 1 { TO_TG } else { TO_CONTACT };
+    s.dmr_tg = c.id & crate::dmr::DMR_TG_MAX;
+    s.dmr_to_idx = if idx < 0xFF { idx as u8 } else { 0xFF };
+}
+
+/// A typed ID as the quick target: a matching DMR_CONTACT's kind, name and index when the table holds it, else a
+/// generic ID.
+pub(crate) fn set_target_id(s: &mut Settings, id: u32, store: &impl ChannelStore) {
+    s.dmr_tg = id & crate::dmr::DMR_TG_MAX;
+    s.dmr_to_kind = TO_ID;
+    s.dmr_to_idx = 0xFF;
+    for i in 0..crate::dmr::DMR_CONTACTS {
+        if i > 254 {
+            break;
+        }
+        if let Some(c) = store.data().dmr_contact(i as u8).filter(|c| c.id == s.dmr_tg) {
+            set_target_contact(s, &c, i);
+            return;
+        }
+    }
 }
 
 /// The active slot's channel number, when it is on a channel.
@@ -59,10 +121,11 @@ pub(crate) fn channel_dmr(app: &App, store: &impl ChannelStore, num: u16) -> Dmr
     }
 }
 
-/// The DMR settings the active slot uses: its channel's table entry when it has one, else the radio's defaults.
+/// The DMR settings the active slot uses: its channel's table entry when it has one, else the radio's defaults;
+/// the quick-menu target overrides the talkgroup.
 pub(crate) fn active_dmr(app: &App, store: &impl ChannelStore) -> DmrChannel {
     let num = active_channel(app);
-    match num.and_then(|n| store.data().dmr_channel(n)) {
+    let mut d = match num.and_then(|n| store.data().dmr_channel(n)) {
         Some(c) => DmrChannel { num: num.unwrap_or(c.num), ..c.clamped() },
         None => DmrChannel {
             num: num.unwrap_or(0),
@@ -70,13 +133,26 @@ pub(crate) fn active_dmr(app: &App, store: &impl ChannelStore) -> DmrChannel {
             ts: app.set.dmr_ts.clamp(1, 2),
             tg: app.set.dmr_tg,
         },
+    };
+    if app.set.dmr_to_kind != TO_NONE {
+        d.tg = app.set.dmr_tg & crate::dmr::DMR_TG_MAX;
     }
+    d
 }
 
 fn active_def(app: &App, store: &impl ChannelStore) -> DmrDef {
     let d = active_dmr(app, store);
     let channel = active_channel(app).is_some_and(|n| store.data().dmr_channel(n).is_some());
-    DmrDef { cc: d.cc, ts: d.ts, tg: d.tg, channel }
+    let selected = app.set.dmr_to_kind != TO_NONE;
+    let mut name = Buf::<16>::new();
+    if selected && app.set.dmr_to_idx < 0xFF {
+        if let Some(c) = store.data().dmr_contact(app.set.dmr_to_idx) {
+            if c.id == app.set.dmr_tg {
+                name.set(c.name.as_bytes());
+            }
+        }
+    }
+    DmrDef { cc: d.cc, ts: d.ts, tg: d.tg, channel, selected, kind: app.set.dmr_to_kind, name }
 }
 
 /// The card's rows, in the manual's order (chapter 28b).
@@ -131,9 +207,19 @@ fn slot(c: &Ctx<'_, DmrDef>, b: &mut Buf<40>) -> u16 {
 }
 
 /// The talkgroup of a group call, or the contact called; the channel's entry or the settings' before any burst.
+/// A quick-menu target shows its own name or `TG`/`ID` label.
 fn tg(c: &Ctx<'_, DmrDef>, b: &mut Buf<40>) -> u16 {
     let m = &c.live.digi.dmr;
     if m.at == 0 {
+        if c.x.selected {
+            if !c.x.name.is_empty() {
+                b.set(c.x.name.as_bytes());
+            } else {
+                b.push(if c.x.kind == TO_TG { b"TG ".as_slice() } else { b"ID " });
+                let _ = uwrite!(b, "{}", c.x.tg);
+            }
+            return TEXT;
+        }
         return id_text(c.x.tg, b);
     }
     id_text(m.tg, b)
@@ -231,6 +317,7 @@ impl View for Dmr {
         use Press::*;
         match (e.key, e.press) {
             (Key::Menu, Short) => app.open(super::nav::Dest::DmrSms),
+            (Key::Star, Long) => super::opts::open_quick(app, super::sms::DMR_MODE),
             (Key::Exit, Short) => app.back(),
             _ => {}
         }
@@ -255,11 +342,20 @@ impl View for Dmr {
         }
         let def = active_def(app, cx.store);
         app.table(lcd, &Table { rows: &ROWS, go: &[], y: 50, h: 21, style: w::KV_STATUS }, cx.live, cx.dev, &def, None);
-        // The foot: where the CC, TS and TG come from (this channel's entry or the defaults) and what waits to go.
+        // The foot: a chosen quick target, where the CC, TS and TG come from (this channel's entry or the defaults)
+        // and what waits to go.
         let n = Self::pending(cx);
         let mut note = Buf::<48>::new();
         if n > 0 {
             let _ = uwrite!(note, "{} waits to go", n);
+        } else if def.selected {
+            note.set(b"Target: ");
+            if !def.name.is_empty() {
+                note.push(def.name.as_bytes());
+            } else {
+                note.push(if def.kind == TO_TG { b"TG ".as_slice() } else { b"ID " });
+                let _ = uwrite!(note, "{}", def.tg);
+            }
         } else if def.channel {
             note.set(b"CC, TS, TG: this channel");
         } else {
@@ -267,12 +363,12 @@ impl View for Dmr {
         }
         let col = if n > 0 { AMBER } else { SUB };
         if app.dirty(R_HELP, Mix::new().h(&note).h(&col).get()) {
-            w::field(lcd, 8, 224, 268, 288, 284, note.as_bytes(), &w::st(&UI_12, col, BG, Align::Left));
+            w::field(lcd, 8, 224, 268, 288, 284, w::fit(note.as_bytes(), &UI_12, 224), &w::st(&UI_12, col, BG, Align::Left));
         }
     }
 
     fn hints(self, _: &App) -> Hints {
-        hints!("OK" "Messages", "BACK" "Back")
+        hints!("OK" "Messages", "*" "Quick", "BACK" "Back")
     }
 }
 
@@ -323,7 +419,11 @@ impl DmrSetup {
             0 => s.dmr_id = (s.dmr_id as i64 + d as i64).rem_euclid(0x0100_0000) as u32,
             1 => s.dmr_cc = (s.dmr_cc as i32 + d).rem_euclid(16) as u8,
             2 => s.dmr_ts = 1 + (s.dmr_ts.clamp(1, 2) as i32 - 1 + d).rem_euclid(2) as u8,
-            _ => s.dmr_tg = (s.dmr_tg as i64 + d as i64).rem_euclid(0x0100_0000) as u32,
+            _ => {
+                s.dmr_tg = (s.dmr_tg as i64 + d as i64).rem_euclid(0x0100_0000) as u32;
+                s.dmr_to_kind = TO_NONE;
+                s.dmr_to_idx = 0xFF;
+            }
         }
     }
 
@@ -334,7 +434,11 @@ impl DmrSetup {
             0 => s.dmr_id = d.dmr_id,
             1 => s.dmr_cc = d.dmr_cc,
             2 => s.dmr_ts = d.dmr_ts,
-            _ => s.dmr_tg = d.dmr_tg,
+            _ => {
+                s.dmr_tg = d.dmr_tg;
+                s.dmr_to_kind = TO_NONE;
+                s.dmr_to_idx = 0xFF;
+            }
         }
     }
 }
@@ -370,16 +474,10 @@ impl View for DmrSetup {
             // OK types the two 24-bit numbers; the colour code and the timeslot are the knob's (their ranges are
             // a click or two apart).
             (Key::Menu, Short) if row == 0 => {
-                app.text.clear();
-                if app.set.dmr_id != 0 {
-                    let _ = uwrite!(app.text, "{}", app.set.dmr_id);
-                }
-                app.open(super::nav::Dest::Text(super::text::TextFor::DmrId));
+                super::text::open(app, super::text::TextFor::DmrId, store);
             }
             (Key::Menu, Short) if row == 3 => {
-                app.text.clear();
-                let _ = uwrite!(app.text, "{}", app.set.dmr_tg);
-                app.open(super::nav::Dest::Text(super::text::TextFor::DmrTg));
+                super::text::open(app, super::text::TextFor::DmrTg, store);
             }
             (Key::Exit, Short) => app.back(),
             _ => {}
@@ -408,10 +506,10 @@ impl View for DmrSetup {
         // The foot: what the page is for, and why a channel works with these values (the per-channel table's
         // entries override them; D27).
         let note: &[u8] = match row {
-            0 => b"These apply with no entry",
+            0 => b"OK types the DMR ID",
             1 => b"0-15: the colour code",
             2 => b"1 or 2: the TDMA slot",
-            _ => b"1-16777215: talkgroup",
+            _ => b"OK types the talkgroup",
         };
         if app.dirty(R_HELP, Mix::new().h(&note).h(&row).get()) {
             w::field(lcd, 8, 224, 268, 288, 284, note, const { &w::st(&UI_12, SUB, BG, Align::Left) });
@@ -419,7 +517,11 @@ impl View for DmrSetup {
     }
 
     fn hints(self, _: &App) -> Hints {
-        hints!(ARROWS "Pick", "Knob" "Change", "BACK" "Done")
+        if matches!(self.row.min(3), 0 | 3) {
+            hints!(ARROWS "Pick", "OK" "Type", "BACK" "Done")
+        } else {
+            hints!(ARROWS "Pick", "Knob" "Change", "BACK" "Done")
+        }
     }
 }
 
@@ -562,7 +664,7 @@ impl DmrChannels {
         let note: &[u8] = match row {
             0 => b"0-15: the colour code",
             1 => b"1 or 2: the TDMA slot",
-            _ => b"1-16777215: talkgroup",
+            _ => b"OK types the talkgroup",
         };
         if app.dirty(R_HELP, Mix::new().h(&note).h(&row).get()) {
             w::field(lcd, 8, 224, 268, 288, 284, note, const { &w::st(&UI_12, SUB, BG, Align::Left) });
@@ -653,5 +755,117 @@ impl View for DmrChannels {
         } else {
             hints!("OK" "Edit", "BACK" "Back")
         }
+    }
+}
+
+/// DMR's contact and talkgroup picker (chapter 28b, DMR-1): the quick menu's target list, read from the store's
+/// [`crate::dmr::DmrContact`] table, with a last row to type an ID instead. OK picks the contact; # types an ID
+/// from anywhere; BACK returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DmrContacts {
+    pub cur: Cursor,
+}
+
+impl DmrContacts {
+    pub fn new(store: &impl ChannelStore) -> Self {
+        let n = DMR_CONTACTS as u16 + 1;
+        let data = store.data();
+        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        DmrContacts { cur: Cursor::first(n, &keep) }
+    }
+}
+
+/// The picker's list: every stored contact or talkgroup in table order, then "Type ID...".
+impl View for DmrContacts {
+    fn name(self) -> &'static str {
+        "DMR contacts"
+    }
+
+    fn title(self, _: &App, b: &mut Buf<10>) {
+        b.set(b"Contacts");
+    }
+
+    fn timeout(self) -> Option<u32> {
+        Some(MENU_TIMEOUT_MS)
+    }
+
+    fn key(self, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
+        use Press::*;
+        let n = DMR_CONTACTS as u16 + 1;
+        let data = store.data();
+        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let cur = self.cur.shown(n, ROWS2C, &keep);
+        match (e.key, e.press) {
+            (Key::Up | Key::Down, Short | Repeat) => self.knob(app, if e.key == Key::Up { -1 } else { 1 }, store),
+            (Key::Menu, Short) if cur.sel == DMR_CONTACTS as u16 => {
+                super::text::open(app, super::text::TextFor::DmrTarget, store);
+            }
+            (Key::Menu, Short) => {
+                if let Some(c) = data.dmr_contact(cur.sel as u8) {
+                    set_target_contact(app.set, &c, cur.sel);
+                    app.back();
+                }
+            }
+            (Key::Hash, Short) => super::text::open(app, super::text::TextFor::DmrTarget, store),
+            (Key::Exit, Short) => app.back(),
+            _ => {}
+        }
+    }
+
+    fn knob(self, app: &mut App, d: i32, store: &impl ChannelStore) {
+        let n = DMR_CONTACTS as u16 + 1;
+        let data = store.data();
+        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let cur = self.cur.step(d, n, ROWS2C, &keep);
+        app.screen = Screen::DmrContacts(DmrContacts { cur });
+    }
+
+    fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
+        let n = DMR_CONTACTS as u16 + 1;
+        let data = cx.store.data();
+        let keep = |i: u16| i == DMR_CONTACTS as u16 || data.dmr_contact(i as u8).is_some();
+        let cur = self.cur.shown(n, ROWS2C, &keep);
+        app.page(lcd, 0u8);
+        app.list_head(lcd, b"Pick target", b"");
+        let rows = cur.rows(n, ROWS2C, &keep, |row, i| {
+            let mut tag = Buf::<8>::new();
+            let mut title = Buf::<20>::new();
+            let mut sub = Buf::<24>::new();
+            let mut dot = false;
+            if i == DMR_CONTACTS as u16 {
+                tag.set(b"New");
+                title.set(b"Type ID...");
+                sub.set(b"Talkgroup or contact");
+            } else if let Some(c) = data.dmr_contact(i as u8) {
+                tag.set(if c.kind == 1 { b"TG" } else { b"ID" });
+                if c.name.is_empty() {
+                    title.set(b"No name");
+                } else {
+                    title.set(c.name.as_bytes());
+                }
+                let _ = uwrite!(sub, "{}", c.id);
+                dot = app.set.dmr_to_kind != TO_NONE && app.set.dmr_to_idx == i as u8;
+            }
+            let r = Row2 {
+                tag: tag.as_bytes(),
+                title: title.as_bytes(),
+                sub: sub.as_bytes(),
+                sub_c: SUB,
+                dot,
+                selected: i == cur.sel,
+                compact: true,
+                ..Row2::default()
+            };
+            if app.dirty(R_ROW + row, Mix::new().h(&r).get() ^ cur.top as u32) {
+                row2(lcd, LIST_Y + row as i32 * ROW2C_H, &r, app.cue());
+            }
+        });
+        app.rows_end_at(lcd, rows, ROWS2C, LIST_Y, ROW2C_H);
+        let more = cur.more(n, ROWS2C, rows, &keep);
+        app.scroll_cue(lcd, (0, ROWS2C as usize), LIST_Y, ROWS2C as i32 * ROW2C_H, more, cur.top as u32, ROWS2C as u32, n as u32);
+    }
+
+    fn hints(self, _: &App) -> Hints {
+        hints!("OK" "Pick", "#" "Type ID", "BACK" "Back")
     }
 }

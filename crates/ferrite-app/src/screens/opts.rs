@@ -46,6 +46,10 @@ pub enum Of {
     M17,
     /// DMR's card and messages (chapter 28b, DMR-1).
     Dmr,
+    /// The quick menu on a digital VFO or channel and on the M17/DMR cards (chapter 28b): destination or DMR target,
+    /// messages, writing one.
+    M17Quick,
+    DmrQuick,
 }
 
 crate::screens::shared::mix_enum!(Of);
@@ -107,6 +111,8 @@ pub(crate) enum Act {
     /// Write a short message in mode `0` (M17) or `1` (DMR): the SMS screen's writing page, from the card or the
     /// list (chapter 28b).
     WriteSms(u8),
+    /// Pick DMR's talkgroup or contact from the store's DMR_CONTACT table (chapter 28b): the contact picker.
+    PickDmrTarget,
 }
 
 pub(crate) type Opt = (&'static str, Act, crate::text::Txt);
@@ -213,6 +219,28 @@ const DMR_OPTS: [Opt; 4] = [
     ("DMR settings", Act::Open(Dest::DmrSetup), txt!("ID, colour code, timeslot, talkgroup")),
     ("Channels", Act::Open(Dest::DmrChannels), txt!("Per-channel colour code, timeslot and talkgroup")),
 ];
+/// Chapter 28b: the quick menu on a digital M17 slot or the M17 card (hold \*): the destination, its messages and
+/// writing one.
+const M17_QUICK: [Opt; 3] = [
+    ("Destination", Act::Open(Dest::Text(super::text::TextFor::M17Dst)), txt!("Who it goes to: a callsign, or @ALL")),
+    ("Messages", Act::Open(Dest::M17Sms), txt!("Kept newest first; OK reads one, hold MENU writes one")),
+    ("Write a message", Act::WriteSms(super::sms::M17_MODE), txt!("Queued as pending: nothing keys up")),
+];
+/// Chapter 28b: the quick menu on a digital DMR slot or the DMR card (hold \*): pick a talkgroup or contact from
+/// the DMR_CONTACT table or type its ID, read the messages and write one.
+const DMR_QUICK: [Opt; 4] = [
+    ("Target", Act::PickDmrTarget, txt!("Saved talkgroup or contact; OK picks")),
+    ("Type ID", Act::Open(Dest::Text(super::text::TextFor::DmrTarget)), txt!("A talkgroup or contact ID")),
+    ("Messages", Act::Open(Dest::DmrSms), txt!("Kept newest first; OK reads one, hold MENU writes one")),
+    ("Write a message", Act::WriteSms(super::sms::DMR_MODE), txt!("Short data to the chosen target")),
+];
+
+/// Open a digital mode's quick menu over the current screen (chapter 28b): `mode` is [`super::sms::M17_MODE`] or
+/// [`super::sms::DMR_MODE`].
+pub(crate) fn open_quick(app: &mut App, mode: u8) {
+    let of = if mode == super::sms::DMR_MODE { Of::DmrQuick } else { Of::M17Quick };
+    app.open_screen(of.screen());
+}
 
 pub(crate) fn rows(of: Of) -> &'static [Opt] {
     match of {
@@ -231,6 +259,8 @@ pub(crate) fn rows(of: Of) -> &'static [Opt] {
         Of::Contacts => &CONTACTS,
         Of::M17 => &M17_OPTS,
         Of::Dmr => &DMR_OPTS,
+        Of::M17Quick => &M17_QUICK,
+        Of::DmrQuick => &DMR_QUICK,
     }
 }
 
@@ -251,6 +281,27 @@ pub(crate) fn title(of: Of) -> &'static [u8] {
         Of::Contacts => b"Contacts",
         Of::M17 => b"M17",
         Of::Dmr => b"DMR",
+        Of::M17Quick => b"M17 quick",
+        Of::DmrQuick => b"DMR quick",
+    }
+}
+
+/// A row's value at the right when it shows a setting's state rather than just `>` (chapter 28b): the M17
+/// destination and the DMR quick target. False when the row has no such value.
+pub(crate) fn right_text(app: &App, store: &impl ChannelStore, act: &Act, b: &mut Buf<24>) -> bool {
+    match act {
+        Act::Open(Dest::Text(super::text::TextFor::M17Dst)) => {
+            let d = &app.set.m17_dst;
+            b.set(if d.is_empty() { b"None".as_slice() } else { d.as_bytes() });
+            true
+        }
+        Act::PickDmrTarget => {
+            if !super::dmr::target_write_store(app.set, store, b) {
+                b.set(b"Defaults");
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -282,7 +333,7 @@ impl View for Options {
             (Key::Digit(d), Short) if !self.confirm && (d as usize) <= all.len() => {
                 let o = Options { row: d - 1, ..self };
                 app.screen = Screen::Options(o);
-                if matches!(all[d as usize - 1].1, Act::Open(_)) {
+                if matches!(all[d as usize - 1].1, Act::Open(_) | Act::PickDmrTarget) {
                     o.key(app, KeyEvent { key: Key::Menu, press: Short }, store);
                 }
             }
@@ -346,8 +397,17 @@ impl View for Options {
                         _ => false,
                     };
                     if !same {
-                        app.open(d);
+                        // a text entry starts from its current value, never from the last screen's buffer
+                        if let Dest::Text(to) = d {
+                            super::text::open(app, to, store);
+                        } else {
+                            app.open(d);
+                        }
                     }
+                }
+                Act::PickDmrTarget => {
+                    // the picker opens over this page, so picking a contact comes back here with its value shown
+                    app.open_screen(Screen::DmrContacts(super::dmr::DmrContacts::new(store)));
                 }
                 // Chapter 28b: writing a short message, from its card or its list: the SMS screen's writing page,
                 // with the App's text buffer empty and ready.
@@ -409,15 +469,19 @@ impl View for Options {
         // APRS-59.10: the APRS list's Traffic row counts the packets dropped as malformed, its help says the last
         // one's reason
         let bad = malformed(self.of, cx.store.data());
-        let right = |a: &Act| -> &[u8] {
-            match a {
-                Act::Open(Dest::AprsTraffic) if bad.0 > 0 => bad.1.as_bytes(),
-                Act::Open(_) => b">",
-                Act::Retries => retries.as_bytes(),
-                _ => b"",
+        let mut vals: [Buf<24>; 8] = core::array::from_fn(|_| Buf::new());
+        for (i, (_, a, _)) in all.iter().enumerate().take(vals.len()) {
+            if right_text(app, cx.store, a, &mut vals[i]) {
+                continue;
             }
-        };
-        options_page(app, lcd, all.iter().map(|(l, a, _)| (l.as_bytes(), right(a))), self.row);
+            match a {
+                Act::Open(Dest::AprsTraffic) if bad.0 > 0 => vals[i].set(bad.1.as_bytes()),
+                Act::Open(_) => vals[i].set(b">"),
+                Act::Retries => vals[i].set(retries.as_bytes()),
+                _ => {}
+            }
+        }
+        options_page(app, lcd, all.iter().enumerate().map(|(i, (l, _, _))| (l.as_bytes(), vals[i].as_bytes())), self.row);
         let (label, _, help) = all[self.row as usize % all.len()];
         if self.confirm {
             let mut q = Buf::<32>::new();
@@ -446,6 +510,16 @@ impl View for Options {
             hints!("OK" "Confirm", "BACK" "Keep")
         } else {
             hints!("OK" "Do it", "0" "Full menu", "BACK" "Back")
+        }
+    }
+
+    /// The quick menu is a menu, not home: PTT on it never keys (the qmenu rule, chapter 28b).
+    fn ptt(self, app: &mut App, down: bool) {
+        if !matches!(self.of, Of::M17Quick | Of::DmrQuick) && down {
+            if super::hf::in_hf(app) {
+                return super::hf::transmit(app);
+            }
+            super::nav::transmit(app);
         }
     }
 }

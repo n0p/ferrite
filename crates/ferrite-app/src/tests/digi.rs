@@ -12,7 +12,7 @@ use crate::uistate;
 use ferrite_core::decoders::Callsign;
 use ferrite_core::msg::{DigiSmsPart, M17Live, RadioCmd, SmsEntry};
 use crate::data::{Data, Op};
-use crate::dmr::DmrChannel;
+use crate::dmr::{DmrChannel, DmrContact};
 use crate::sample::Sample;
 
 /// The readback's lines (LINK-19), as `ui` sends them.
@@ -713,4 +713,236 @@ fn dmr_send_uses_the_channels_table_entry() {
     };
     assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_TG), 999, "the default TG");
     assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_CC_TS), 3 | (1 << 4), "the default CC and TS");
+}
+
+/// Chapter 28b: Tools keeps nine rows; row 9 is Digital voice, whose third-level list holds M17 (0 3 9 1) and
+/// DMR (0 3 9 2). No item 10 remains.
+#[test]
+fn digital_voice_submenu_paths_and_keys() {
+    use crate::screens::groups::{items, GROUP_ITEMS, SUBS};
+    assert_eq!(GROUP_ITEMS[2].len(), 9, "Tools has nine rows");
+    assert_eq!(items(3, 0).at(8).name(), "Digital voice");
+    assert_eq!(items(3, 9).len(), 2);
+    assert_eq!((items(3, 9).at(0).name(), items(3, 9).at(1).name()), ("M17", "DMR"));
+    assert!(SUBS.iter().any(|((g, s), _)| (*g, *s) == (3, 9)));
+    assert_eq!(crate::screens::nav::menu0(&[3, 9]), Some(Dest::Sub(3, 9)));
+    assert_eq!(crate::screens::nav::menu0(&[3, 9, 1]), Some(Dest::M17));
+    assert_eq!(crate::screens::nav::menu0(&[3, 9, 2]), Some(Dest::Dmr));
+    assert_eq!(crate::screens::nav::menu0(&[3, 10]), None, "no invisible tenth item");
+
+    let mut t = T::new();
+    t.app.open(Dest::Group(3));
+    t.wait(50);
+    t.tap(Key::Digit(9));
+    assert!(matches!(t.app.screen(), Screen::Group(g) if (g.g, g.sub, g.row) == (3, 9, 0)), "{:?}", t.app.screen());
+    t.tap(Key::Digit(1));
+    assert_eq!(t.app.screen().name(), "M17");
+    t.tap(Key::Exit);
+    assert!(matches!(t.app.screen(), Screen::Group(g) if (g.g, g.sub) == (3, 9)), "{:?}", t.app.screen());
+    t.tap(Key::Digit(2));
+    assert_eq!(t.app.screen().name(), "DMR");
+
+    // The submenu rows show M17's destination and DMR's colour code/timeslot; a chosen target shows its label.
+    t.app.go_home();
+    t.app.open(Dest::Sub(3, 9));
+    t.wait(50);
+    let v = ui(&t);
+    assert!(line_starting(&v, "row 1 ").contains("No destination"), "{v:#?}");
+    assert!(line_starting(&v, "row 2 ").contains("CC 1, TS 1"), "{v:#?}");
+    t.app.set.dmr_to_kind = crate::screens::dmr::TO_TG;
+    t.app.set.dmr_tg = 4242;
+    t.app.set.dmr_to_idx = 0xFF;
+    let v = ui(&t);
+    assert!(line_starting(&v, "row 2 ").contains("TG 4242"), "{v:#?}");
+}
+
+/// M17-2: the options page's Destination row shows the current destination and opens text entry from that value,
+/// never from an earlier screen's text buffer (the DMR ID typed before, say).
+#[test]
+fn m17_destination_options_show_and_load_its_value() {
+    let mut t = T::new();
+    t.app.set.m17_dst = settings_text("VE7ABC");
+    t.app.text.clear();
+    for &c in b"1234567" {
+        t.app.text.push(&[c]);
+    }
+    t.open(Dest::M17);
+    t.hold(Key::Menu);
+    assert_eq!(t.app.screen().name(), "Options");
+    let v = ui(&t);
+    assert!(line_starting(&v, "row 3 ").contains("\"VE7ABC\""), "{v:#?}");
+    t.tap(Key::Digit(3));
+    t.wait(50);
+    assert_eq!(t.app.screen().name(), "Text entry");
+    assert_eq!(t.app.text.as_bytes(), b"VE7ABC", "the settings' value, not the stale buffer");
+    // Clearing and keeping stores the new destination.
+    clear_entry(&mut t);
+    assert_eq!(t.app.screen().name(), "Text entry");
+    t.tap(Key::Hash);
+    t.tap(Key::Hash); // digits
+    for d in b"7654321" {
+        t.tap(Key::Digit(d - b'0'));
+    }
+    t.tap(Key::Menu);
+    t.wait(50);
+    assert_eq!(t.app.set.m17_dst.as_bytes(), b"7654321");
+    assert_eq!(t.app.screen().name(), "M17");
+}
+
+/// D26: the DMR settings grid's hints name OK Type on the two typed cells (DMR ID and talkgroup) and the knob on
+/// colour code and timeslot; the foot says what OK types there.
+#[test]
+fn dmr_setup_hints_follow_the_cell() {
+    let mut t = T::new();
+    t.open(Dest::DmrSetup);
+    let hints = |t: &T| t.app.screen().hints(&t.app).as_slice().to_vec();
+    assert!(hints(&t).contains(&("OK", "Type")), "{:?}", hints(&t));
+    t.tap(Key::Right); // row 1: colour code
+    assert!(hints(&t).contains(&("Knob", "Change")), "{:?}", hints(&t));
+    assert!(!hints(&t).contains(&("OK", "Type")), "{:?}", hints(&t));
+    t.tap(Key::Down); // row 3: talkgroup
+    assert!(hints(&t).contains(&("OK", "Type")), "{:?}", hints(&t));
+    // OK on the talkgroup types it from the current value.
+    t.tap(Key::Menu);
+    t.wait(50);
+    assert_eq!(t.app.screen().name(), "Text entry");
+    assert_eq!(t.app.text.as_bytes(), b"1");
+}
+
+/// Chapter 28b: the DMR quick menu (hold * on a digital VFO/channel or the DMR card) picks a talkgroup/contact
+/// from DMR_CONTACT or types an ID; the chosen target is used in DMR sends even over the channel's entry, and the
+/// DMR card shows it.
+#[test]
+fn dmr_quick_target_picker_and_send() {
+    let mut h = D::new();
+    h.app.radio.tx_built = true;
+    let mut name = ferrite_ui::text::Buf::<16>::new();
+    name.set(b"Local");
+    assert!(h.s.request(Op::DmrContact(3, DmrContact { kind: 1, id: 9, name })));
+    let mut name = ferrite_ui::text::Buf::<16>::new();
+    name.set(b"Alice");
+    assert!(h.s.request(Op::DmrContact(5, DmrContact { kind: 0, id: 1_234_567, name })));
+
+    // The DMR card's quick menu: Target -> picker -> Local.
+    h.open(Dest::Dmr);
+    h.hold(Key::Star);
+    assert_eq!(h.app.screen().name(), "Options");
+    let v = h.lines();
+    assert!(line_starting(&v, "row 1 ").contains("\"Defaults\""), "{v:#?}");
+    h.tap(Key::Digit(1)); // opens the picker
+    h.wait(50);
+    assert_eq!(h.app.screen().name(), "DMR contacts");
+    let v = h.lines();
+    assert!(line_starting(&v, "dmrcontacts ").contains("sel=3"), "{v:#?}");
+    h.tap(Key::Menu); // picks Local, back to the quick menu
+    h.wait(50);
+    assert_eq!(h.app.screen().name(), "Options");
+    assert_eq!((h.app.set.dmr_to_kind, h.app.set.dmr_tg, h.app.set.dmr_to_idx), (crate::screens::dmr::TO_TG, 9, 3));
+    let v = h.lines();
+    assert!(line_starting(&v, "row 1 ").contains("\"Local\""), "{v:#?}");
+    h.tap(Key::Exit); // back to the DMR card
+    let t = h.texts();
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("Local")), "the card shows the target: {t:#?}");
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("Target: Local")), "the card's foot: {t:#?}");
+
+    // A channel's DMR entry gives CC and TS; the selected target overrides its talkgroup, in the card and the send.
+    h.app.set.dmr_id = 1_234_567;
+    h.app.set_channel(0, 0, 0, &h.s);
+    assert!(h.s.request(Op::DmrChannel(dch(0, 7, 2, 4242))));
+    h.open(Dest::Dmr);
+    h.wait(50);
+    let t = h.texts();
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("Local")), "{t:#?}");
+    h.app.screen = Screen::Sms(Sms { mode: SmsEntry::DMR, page: COMPOSE, ..Sms::list(SmsEntry::DMR) });
+    h.app.text.clear();
+    h.wait(50);
+    assert!(line_starting(&h.lines(), "sms ").contains("to=\"Local\""), "{:?}", h.lines());
+    h.tap(Key::Digit(1));
+    h.cmds();
+    h.tap(Key::Menu);
+    h.wait(50);
+    let cmds = h.cmds();
+    let cfg = |what: u8| -> u64 {
+        cmds.iter()
+            .find_map(|c| match c {
+                RadioCmd::DigiCfg(x) if x.what == what => Some(x.value()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no DigiCfg {what} in {cmds:?}"))
+    };
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_TG), 9, "the chosen target, not the channel's TG");
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_CC_TS), 7 | (2 << 4), "the channel's CC and TS stay");
+    assert_eq!(cfg(ferrite_core::msg::DigiCfg::DMR_ID), 1_234_567);
+
+    // Choosing the private contact by its row: ID and name follow it.
+    h.open(Dest::Dmr);
+    h.hold(Key::Star);
+    h.tap(Key::Digit(1));
+    h.wait(50);
+    h.knob(1); // next shown contact: Alice at index 5
+    h.tap(Key::Menu);
+    h.wait(50);
+    assert_eq!((h.app.set.dmr_to_kind, h.app.set.dmr_tg, h.app.set.dmr_to_idx), (crate::screens::dmr::TO_CONTACT, 1_234_567, 5));
+    h.tap(Key::Exit);
+
+    // Type ID from the quick menu: a typed 4242 is the target, with no contact name.
+    h.hold(Key::Star);
+    h.tap(Key::Digit(2));
+    h.wait(50);
+    assert_eq!(h.app.screen().name(), "Text entry");
+    for d in b"4242" {
+        h.tap(Key::Digit(d - b'0'));
+    }
+    h.tap(Key::Menu);
+    h.wait(50);
+    assert_eq!((h.app.set.dmr_to_kind, h.app.set.dmr_tg, h.app.set.dmr_to_idx), (crate::screens::dmr::TO_ID, 4242, 0xFF));
+    assert_eq!(h.app.screen().name(), "DMR");
+    let t = h.texts();
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("ID 4242")), "{t:#?}");
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("Target: ID 4242")), "{t:#?}");
+}
+
+/// Chapter 28b: the M17 quick menu (hold * on an M17 VFO/channel or the M17 card) offers Destination, Messages
+/// and Write a message; the card hints offer * Quick; PTT on the quick menu does not key.
+#[test]
+fn m17_quick_menu_rows_and_destination() {
+    let mut t = T::new();
+    t.app.set.m17_dst = settings_text("VE7ABC");
+    t.open(Dest::M17);
+    t.hold(Key::Star);
+    assert_eq!(t.app.screen().name(), "Options");
+    let v = ui(&t);
+    assert!(line_starting(&v, "row 1 ").contains("\"Destination\"") && line_starting(&v, "row 1 ").contains("\"VE7ABC\""), "{v:#?}");
+    assert!(v.iter().any(|l| l.starts_with("row 2 ") && l.contains("\"Messages\"")), "{v:#?}");
+    assert!(v.iter().any(|l| l.starts_with("row 3 ") && l.contains("\"Write a message\"")), "{v:#?}");
+    // PTT is refused quietly on the quick menu.
+    let s = store();
+    let now = t.t;
+    t.app.key_down(Key::PTT, now, &s);
+    t.app.tick(now + 20, &t.live, &s);
+    assert_eq!(t.app.screen().name(), "Options");
+    t.app.key_up(Key::PTT, now + 100, &s);
+    // Destination opens text entry with the current destination.
+    t.tap(Key::Digit(1));
+    t.wait(50);
+    assert_eq!(t.app.screen().name(), "Text entry");
+    assert_eq!(t.app.text.as_bytes(), b"VE7ABC");
+    t.tap(Key::Exit); // deletes
+    t.tap(Key::Menu); // keep
+    assert_eq!(t.app.set.m17_dst.as_bytes(), b"VE7AB");
+}
+
+/// The contacts picker always has the Type ID row, so an empty DMR_CONTACT table can still be typed into.
+#[test]
+fn dmr_contacts_picker_has_type_id_without_contacts() {
+    let mut h = D::new();
+    h.open(Dest::Dmr);
+    h.hold(Key::Star);
+    h.tap(Key::Digit(1));
+    h.wait(50);
+    assert_eq!(h.app.screen().name(), "DMR contacts");
+    let t = h.texts();
+    assert!(t.iter().any(|l| l.starts_with("t ") && l.contains("Type ID...")), "{t:#?}");
+    h.tap(Key::Hash);
+    assert_eq!(h.app.screen().name(), "Text entry");
 }

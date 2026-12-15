@@ -116,9 +116,9 @@ pub enum Dest {
     Sstv,
     /// B26: ACARS messages (MENU 0 3 8; on trial).
     Acars,
-    /// B27: M17 (MENU 0 3 9, chapter 28b).
+    /// B27: M17 (MENU 0 3 9 1, chapter 28b).
     M17,
-    /// B28: DMR (MENU 0 3 10, chapter 28b).
+    /// B28: DMR (MENU 0 3 9 2, chapter 28b).
     Dmr,
     /// B15: frequency counter (MENU 0 3 2).
     Counter,
@@ -354,7 +354,7 @@ impl Dest {
 }
 
 /// Every destination once (groups and lists by one example each), for tests and the screen inventory.
-pub const ALL: [Dest; 80] = {
+pub const ALL: [Dest; 81] = {
     use Dest::*;
     [
         Entry(1), ChannelEdit, Value(Item::Squelch), Tones, Text(super::text::TextFor::Callsign), PositionEntry, SaveChannel, AddRepeater, RangePreset,
@@ -366,14 +366,14 @@ pub const ALL: [Dest; 80] = {
         LinkStatus, WriteProgress, PowerOff, EmptyBattery, Mailbox,
         Group(1), Sub(4, 2), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, Acars, AprsTraffic, SmartBeacon,
         // Chapter 28b's digital modes, at the end so every screen before them keeps its place in the jump list (and
-        // its golden).
-        M17, Dmr, M17Sms, DmrSms, DmrSetup, DmrChannels,
+        // its golden). Digital voice's submenu (MENU 0 3 9) is a third-level list, appended for a golden of its own.
+        M17, Dmr, M17Sms, DmrSms, DmrSetup, DmrChannels, Sub(3, 9),
     ]
 };
 
 /// MENU 0 paths that open a screen or a third-level list (manual Appendix A). Every other path
 /// is a plain value, edited in its group's list.
-pub const MENU0: [(&[u8], Dest); 62] = [
+pub const MENU0: [(&[u8], Dest); 63] = [
     (&[1, 6], Dest::Sub(1, 6)),
     (&[1, 4], Dest::RangePresets),
     (&[1, 5], Dest::SkipList),
@@ -390,8 +390,9 @@ pub const MENU0: [(&[u8], Dest); 62] = [
     (&[3, 6], Dest::Satellites), // SAT-1
     (&[3, 7], Dest::Sstv), // SSTV-1
     (&[3, 8], Dest::Acars), // ACARS-1
-    (&[3, 9], Dest::M17), // M17-1: chapter 28b
-    (&[3, 10], Dest::Dmr), // DMR-1: chapter 28b
+    (&[3, 9], Dest::Sub(3, 9)), // Digital voice: M17 and DMR (chapter 28b)
+    (&[3, 9, 1], Dest::M17), // M17-1: chapter 28b
+    (&[3, 9, 2], Dest::Dmr), // DMR-1: chapter 28b
     (&[4, 1], Dest::EventLog),
     (&[4, 2], Dest::Sub(4, 2)),
     (&[4, 2, 1], Dest::Pages), // DEC-22

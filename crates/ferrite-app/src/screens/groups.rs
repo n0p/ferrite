@@ -160,8 +160,7 @@ const G3: Items = items!(
     "Satellites||", txtc!("Passes, pointing and Doppler for FM satellites."),
     "SSTV||", txtc!("Receive and send pictures."),
     "ACARS||", txtc!("Aircraft data messages (on trial)."),
-    "M17||", txtc!("Frames and short messages on M17."),
-    "DMR||", txtc!("Tier II bursts, talkgroups and short messages."),
+    "Digital voice|M17, DMR|", txtc!("M17 and DMR: cards, messages and settings."),
 );
 const G4: Items = items!(
     "Event log||", txtc!("Every decode and alert."),
@@ -231,7 +230,7 @@ pub(crate) const GROUP_ITEMS: [Items; 9] = [G1, G2, G3, G4, G5, G6, G7, G8, G9];
 const SHORT: [&str; 9] = ["Scan", "Channels", "Tools", "Decoders", "APRS", "GPS", "Display", "Transmit", "System"];
 
 /// The third-level lists, by group and item.
-pub(crate) const SUBS: [((u8, u8), Items); 23] = [
+pub(crate) const SUBS: [((u8, u8), Items); 24] = [
     ((1, 6), items!(
         "Pause time|1 min|", txtc!("# on home pauses watch this long."),
         "Direction|Up|", txtc!("Scan up or down."),
@@ -386,6 +385,11 @@ pub(crate) const SUBS: [((u8, u8), Items); 23] = [
         // TERM-28: the cable log is in bench builds only; last, so the items above keep their numbers.
         ; cable_log!()
     )),
+    // Digital voice (MENU 0 3 9): the two modes' cards and their options (chapter 28b).
+    ((3, 9), items!(
+        "M17||", txtc!("Frames and short messages on M17."),
+        "DMR||", txtc!("Tier II bursts, talkgroups and short messages."),
+    )),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -430,13 +434,15 @@ pub(crate) fn restore_row(app: &mut App) {
     }
 }
 
-/// The nine groups and the third-level lists: where each keeps its last item (MENU-24).
-pub(crate) const MEMO_BYTES: usize = (9 + SUBS.len()).div_ceil(2);
+/// The nine groups and the third-level lists: where each keeps its last item (MENU-24). The digital voice submenu
+/// (0 3 9) opens at its first row and keeps no memo, so the nibbles stay at 16 bytes (the App's RAM budget).
+pub(crate) const MEMO_BYTES: usize = 16;
 
 /// A group's (g 1-9, sub 0) or third-level list's place in [`App`]'s `group_rows`, in nibbles.
 pub(crate) fn memo(g: u8, sub: u8) -> Option<usize> {
     match sub {
         0 => (1..=9).contains(&g).then(|| g as usize - 1),
+        _ if (g, sub) == (3, 9) => None,
         _ => SUBS.iter().position(|(p, _)| *p == (g, sub)).map(|i| 9 + i),
     }
 }
@@ -975,15 +981,21 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             let _ = uwrite!(b, "{}.{} ms", d / 10, d % 10);
             s.scope_dwell != 100
         }
-        // Chapter 28b: M17's row shows the destination messages go to; DMR's the colour code and timeslot a
-        // channel works with (its own table entry when it has one, else the defaults).
-        [3, 9] => {
+        // Chapter 28b: under Digital voice (0 3 9), M17's row shows the destination messages go to; DMR's the
+        // chosen quick target, else the colour code and timeslot a channel works with.
+        [3, 9, 1] => {
             b.set(if s.m17_dst.is_empty() { b"No destination".as_slice() } else { s.m17_dst.as_bytes() });
             !s.m17_dst.is_empty()
         }
-        [3, 10] => {
-            let _ = uwrite!(b, "CC {}, TS {}", s.dmr_cc.min(15), s.dmr_ts.clamp(1, 2));
-            s.dmr_cc != Settings::DEFAULT.dmr_cc || s.dmr_ts != Settings::DEFAULT.dmr_ts
+        [3, 9, 2] => {
+            let mut t = Buf::<24>::new();
+            if super::dmr::target_write(s, &mut t) {
+                b.set(t.as_bytes());
+                true
+            } else {
+                let _ = uwrite!(b, "CC {}, TS {}", s.dmr_cc.min(15), s.dmr_ts.clamp(1, 2));
+                s.dmr_cc != Settings::DEFAULT.dmr_cc || s.dmr_ts != Settings::DEFAULT.dmr_ts
+            }
         }
         [5, 3] => {
             // APRS-29.2: Off, Tracker, On or KISS

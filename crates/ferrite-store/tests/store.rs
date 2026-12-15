@@ -1401,9 +1401,9 @@ fn a_0_9_14_payload_loads_the_digital_modes_defaults() {
     use ferrite_app::settings::Text;
     use ferrite_store::io::Flash;
 
-    /// The digital modes' bytes at the settings' end: DMR's ID (4), colour code, timeslot, talkgroup (4) and M17's
-    /// destination (10).
-    const DMR_M17: usize = 4 + 1 + 1 + 4 + 10;
+    /// The digital modes' bytes at the settings' end: DMR's ID (4), colour code, timeslot, talkgroup (4), M17's
+    /// destination (10) and the DMR quick target's kind and index (2).
+    const DMR_M17: usize = 4 + 1 + 1 + 4 + 10 + 2;
 
     struct V(Vec<u8>);
     impl Sink for V {

@@ -80,11 +80,16 @@ impl Sms {
     }
 
     /// The destination a message written here goes to, as the settings or the active channel's table entry have
-    /// it: M17's default destination (empty: none set), or DMR's talkgroup.
+    /// it: M17's default destination (empty: none set), or DMR's chosen target or talkgroup.
     pub(crate) fn destination(self, app: &App, store: &impl ChannelStore) -> Buf<16> {
         let mut b = Buf::<16>::new();
         if self.mode == SmsEntry::DMR {
-            let _ = uwrite!(b, "TG {}", super::dmr::active_dmr(app, store).tg);
+            let mut t = Buf::<24>::new();
+            if super::dmr::target_write_store(app.set, store, &mut t) {
+                b.set(t.as_bytes());
+            } else {
+                let _ = uwrite!(b, "TG {}", super::dmr::active_dmr(app, store).tg);
+            }
         } else {
             b.push(app.set.m17_dst.as_bytes());
         }

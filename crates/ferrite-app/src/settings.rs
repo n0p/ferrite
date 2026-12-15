@@ -440,6 +440,11 @@ pub struct Settings {
     pub dmr_tg: u32,
     /// M17 (digimodes/um17): the destination, a callsign or the broadcast address; empty until set.
     pub m17_dst: Text<10>,
+    /// DMR quick menu's target (chapter 28b): 0 none (the channel's entry or the defaults above apply),
+    /// 1 talkgroup, 2 contact, 3 a typed ID. Its ID is `dmr_tg`; stored at the record's end.
+    pub dmr_to_kind: u8,
+    /// The quick target's DMR_CONTACT table index, or 0xFF for a typed ID, none or contact 255.
+    pub dmr_to_idx: u8,
 }
 
 /// 0 9 1 4 (KEY-7.7): what PTT B does. Only these two for now; a tool or quick setting may join them later.
@@ -722,6 +727,8 @@ impl Settings {
         dmr_ts: 1,
         dmr_tg: 1,
         m17_dst: Text::EMPTY,
+        dmr_to_kind: 0,
+        dmr_to_idx: 0xFF,
     };
 
     /// Values a stored or linked record may hold out of range, brought back in (load_settings, the link's
@@ -807,6 +814,11 @@ impl Settings {
         }
         self.dmr_id &= 0x00FF_FFFF;
         self.dmr_tg &= 0x00FF_FFFF;
+        // DMR's quick target: a damaged record's kind stays in range and a stale index is dropped.
+        self.dmr_to_kind = if self.dmr_to_kind > 3 { 0 } else { self.dmr_to_kind };
+        if self.dmr_to_kind == 0 {
+            self.dmr_to_idx = 0xFF;
+        }
     }
 
     /// TONE-21: the talk permit sequence as the Radio task plays it: the steps, or none while it is off.

@@ -706,6 +706,11 @@ impl View for Home {
             (Key::Star, Short) => quick_mute(app), // HOME-15
             // HOME-17: hold \* is the quick menu (reverse is its PTT A); not while the active slot scans (KEY-18)
             (Key::Star, Long) if app.scan_mask & 1 << app.active != 0 => {}
+            // Chapter 28b: on a digital VFO or channel hold * is the mode's quick menu (target, messages).
+            (Key::Star, Long) if crate::slot::mode_digital(app.slot(app.active).cfg().mode) => {
+                let mode = if app.slot(app.active).cfg().mode == crate::slot::DMR { super::sms::DMR_MODE } else { super::sms::M17_MODE };
+                super::opts::open_quick(app, mode);
+            }
             (Key::Star, Long) => super::qmenu::open(app),
             (Key::Digit(d), Short) => app.open(Dest::Entry(d)), // NAV-4, VFO-11
             // HOME-8: the shortcut runs at the long press, a popup names it (KEY-11).
@@ -773,6 +778,8 @@ impl Home {
         }
         let a = app.active;
         let group = if app.bcast_slot() == Some(a) && !app.slots[a as usize].on_channel() { "Seek" } else { group }; // BCR-25
+        // Chapter 28b: on a digital VFO or channel hold * is the mode's quick menu (target, messages).
+        let mid = if crate::slot::mode_digital(app.slot(a).cfg().mode) { ("*", "Quick") } else { mid };
         // HOME-10.1: hold ABC (the SLOT key, as marked), the slot's settings (EDIT-1, EDIT-2), where a tap's A·B·C
         // told nothing new
         HintList::new(&[("Hold ABC", "Edit"), mid, (ARROWS_LR, group)])

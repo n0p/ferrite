@@ -1,4 +1,4 @@
-//! M17 (MENU 0 3 9; chapter 28b, M17-1, M17-2; B27): the last frame the M17 decoder heard — its source and
+//! M17 (MENU 0 3 9 1; chapter 28b, M17-1, M17-2; B27): the last frame the M17 decoder heard — its source and
 //! destination, what kind it was, how sure the demodulator's bits were, how many frames since power on and how
 //! long ago the last — and the way into the short messages kept for it (C20). The card reads the Radio task's
 //! snapshot ([`ferrite_core::msg::LiveAll::digi`]), never the Console link's `Device`, so nothing here grows the
@@ -156,6 +156,7 @@ impl View for M17 {
         use Press::*;
         match (e.key, e.press) {
             (Key::Menu, Short) => app.open(super::nav::Dest::M17Sms),
+            (Key::Star, Long) => super::opts::open_quick(app, super::sms::M17_MODE),
             (Key::Exit, Short) => app.back(),
             _ => {}
         }
@@ -197,6 +198,6 @@ impl View for M17 {
     }
 
     fn hints(self, _: &App) -> Hints {
-        hints!("OK" "Messages", "BACK" "Back")
+        hints!("OK" "Messages", "*" "Quick", "BACK" "Back")
     }
 }
