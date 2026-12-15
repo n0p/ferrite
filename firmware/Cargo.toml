@@ -54,12 +54,12 @@ clock-192 = []
 clock-240 = []
 
 # Private experimental voice branch: links the Codec 2 3200 crate (ucodec2,
-# LGPL-2.1, private use only) into the firmware and wires M17 voice receive:
-# the decoder's voice payloads are decoded in a thread-mode task into an 8 kHz
-# PCM ring, which the DSP task plays out of DAC1 (firmware/src/voice.rs).  Also
-# enables the AMBE 2450 crate (umbelib, ISC) for the DMR RX path, built and
-# available for the next step but not yet placed in BSS or called.  Not
-# enabled by default or by tx/tx-bench.
+# LGPL-2.1, private use only) and the AMBE 2450 decoder (umbelib, ISC) into
+# the firmware and wires M17 and DMR voice receive: the decoder's voice
+# payloads are decoded in a thread-mode task into an 8 kHz PCM ring, which the
+# DSP task plays out of DAC1 (firmware/src/voice.rs).  Codec 2 3200 and AMBE
+# 2450 share one BSS arena (Codec 2's 11,176 B).  Not enabled by default or by
+# tx/tx-bench.
 voice = ["dep:ucodec2", "dep:umbelib", "ferrite-core/voice", "ferrite-app/voice", "ferrite-store/voice"]
 
 [dependencies]

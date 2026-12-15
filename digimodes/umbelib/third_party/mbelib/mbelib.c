@@ -60,7 +60,11 @@ typedef struct
   float k;
 } mbe_osc;
 
-static inline __attribute__ ((always_inline)) void
+/* Out of line: with UMBELIB_UVQ=3 in the firmware the synthesis keeps its
+ * oscillators in scalars, and these init helpers would be inlined many times
+ * over; a single shared copy keeps mbe_synthesizeSpeechf small and its stack
+ * frame short. */
+static __attribute__ ((noinline)) void
 mbe_osc_init (mbe_osc * o, float phase, float step)
 {
   o->c0 = cosf (phase);
@@ -103,7 +107,7 @@ mbe_mix3_noise (mbe_osc * a, mbe_osc * b, mbe_osc * c, float amp,
   return s;
 }
 
-static inline __attribute__ ((always_inline)) void
+static __attribute__ ((noinline)) void
 mbe_unvoiced3_init (mbe_osc * o0, mbe_osc * o1, mbe_osc * o2,
                     float base, int l, float uvstep, float uvoffset,
                     unsigned int *seed)
@@ -336,6 +340,10 @@ mbe_synthesizeSpeechf (float *aout_buf, mbe_parms * cur_mp,
   // voiced/unvoiced/gain settings
   uvsine = (float) 1.3591409 * M_E;
   uvrand = (float) 2.0;
+
+#ifdef UMBELIB_UVQ
+  uvquality = UMBELIB_UVQ;
+#endif
 
   if ((uvquality < 1) || (uvquality > MBE_MAX_UVQ))
     {

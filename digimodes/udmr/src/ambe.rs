@@ -48,22 +48,18 @@ pub const BURST_BYTES: usize = VOCODER_BITS / 8;
 
 /// DMR AMBE deinterleave schedule: on-air bit `2i` -> `(R_W[i], R_X[i])`, bit `2i+1` -> `(R_Y[i], R_Z[i])`.
 /// DSD `dmr_const.h` (ISC), used by mbelib's `mbe_processAmbe3600x2450Frame`.
-#[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
 static R_W: [u8; 36] = [
     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
     0, 1, 0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2,
 ];
-#[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
 static R_X: [u8; 36] = [
     23, 10, 22, 9, 21, 8, 20, 7, 19, 6, 18, 5, 17, 4, 16, 3, 15, 2,
     14, 1, 13, 0, 12, 10, 11, 9, 10, 8, 9, 7, 8, 6, 7, 5, 6, 4,
 ];
-#[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
 static R_Y: [u8; 36] = [
     0, 2, 0, 2, 0, 2, 0, 2, 0, 3, 0, 3, 1, 3, 1, 3, 1, 3,
     1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3,
 ];
-#[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
 static R_Z: [u8; 36] = [
     5, 3, 4, 2, 3, 1, 2, 0, 1, 13, 0, 12, 22, 11, 21, 10, 20, 9,
     19, 8, 18, 7, 17, 6, 16, 5, 15, 4, 14, 3, 13, 2, 12, 1, 11, 0,
@@ -118,7 +114,6 @@ const fn build_syndrome() -> [u16; 2048] {
     t
 }
 
-#[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
 static GOLAY_SYNDROME: [u16; 2048] = build_syndrome();
 
 /// Golay(23,12): a 23-bit word (data in bits 22..11, parity in bits 10..0) -> corrected 12-bit data and the

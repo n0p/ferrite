@@ -527,6 +527,12 @@ fn dmr_found(f: &ferrite_core::decoders::DmrFrame) {
     if matches!(f.data, ferrite_core::decoders::DmrData::Sms { text, .. } if !text.is_empty()) {
         MESSAGES.fetch_add(1, Relaxed);
     }
+    // Voice branch: a voice burst's 216 vocoder bits go to the voice task for AMBE 2450 decoding; the finding
+    // itself still goes to the Radio task for the DMR screen.
+    #[cfg(feature = "voice")]
+    if let Some(payload) = f.voice {
+        crate::voice::send_dmr(&payload);
+    }
     let _ = DIGI_RX.try_send(ferrite_core::msg::DigiFound::Dmr(*f));
 }
 
@@ -756,11 +762,11 @@ pub async fn task() {
                 // M17-1, DMR-1: a 4FSK decoder has the slot, so the Radio task's receive tick opens the data route
                 // on the chip feeding ADC1 (`Radio::data_af`), and the next capture takes the wide decimator.
                 DATA_RX.store(claim == Claim::None && running.data(), Relaxed);
-                // Voice branch: M17 voice runs only while the M17 decoder owns the slot and the active slot's
-                // squelch is open; any other state stops playback and releases the audio route.
+                // Voice branch: M17 and DMR voice run only while their decoder owns the slot and the active
+                // slot's squelch is open; any other state stops playback and releases the audio route.
                 #[cfg(feature = "voice")]
                 {
-                    let on = claim == Claim::None && running == DecoderKind::M17 && voice_open;
+                    let on = claim == Claim::None && matches!(running, DecoderKind::M17 | DecoderKind::Dmr) && voice_open;
                     if !on && voice_playing {
                         voice_stop(&mut voice_playing);
                     }

@@ -35,6 +35,8 @@ SLOW_CALLS = {
     "Radio>::own_step": "chip owner table: a decoder's claim or release, once a tick (TX-49.2)",
     "Radio>::tx_take": "chip owner table: a key-up takes its chip, once per key-up (TX-49.2)",
     "Radio>::tx_release": "chip owner table: transmit lets go, once per unkey (TX-49.2)",
+    "Radio>::digi": "digital voice and SMS rings drained once per received frame (a DMR voice burst is 60 ms apart, an M17 stream payload 40 ms)",
+    "Radio>::digi_sms": "the SMS send request the UI task leaves, once a message",
     "ferrite_core::same::": "a SAME header parsed, once per finished burst (DEC-19)",
 }
 # Slow tables that interrupt context reads on purpose: none of them per sample or per tick. Each entry is (regex,

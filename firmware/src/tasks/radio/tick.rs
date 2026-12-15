@@ -408,8 +408,8 @@ impl Radio {
         if aprs_open != self.aprs_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::Squelch(aprs_open)).is_ok() {
             self.aprs_open_sent = aprs_open;
         }
-        // Voice branch: the active M17 slot's squelch to the DSP task, whose voice playback stops and releases
-        // the audio route when it closes.
+        // Voice branch: the active M17/DMR slot's squelch to the DSP task, whose voice playback stops and
+        // releases the audio route when it closes.
         #[cfg(feature = "voice")]
         {
             let mut voice_open = false;

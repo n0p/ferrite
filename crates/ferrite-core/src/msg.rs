@@ -1949,7 +1949,7 @@ mod tests {
         assert_eq!((d.m17.frames, d.m17.kind, d.m17.flags, d.m17.number, d.m17.at), (2, 2, 0, 0, 20));
         assert_eq!(d.sms.len(), 1, "no text, no entry");
         // DMR: a short message names its destination and sender; voice names neither.
-        let burst = |data| crate::decoders::DmrFrame { sync: udmr::sync::Kind::BsData, cc: 3, slot: 2, data, fixed: 5, sync_errors: 0, confidence: 200 };
+        let burst = |data| crate::decoders::DmrFrame { sync: udmr::sync::Kind::BsData, cc: 3, slot: 2, data, fixed: 5, sync_errors: 0, confidence: 200, voice: None };
         d.found(&DigiFound::Dmr(burst(crate::decoders::DmrData::Sms { dest: 9, source: 0x12_3456, group: false, text: crate::decoders::SmsText::of(b"hola") })), 30);
         let l = &d.dmr;
         assert_eq!((l.bursts, l.cc, l.slot, l.kind, l.tg, l.src, l.confidence, l.fixed, l.at), (1, 3, 2, 1, 9, 0x12_3456, 200, 5, 30));

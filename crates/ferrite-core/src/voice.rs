@@ -743,4 +743,262 @@ mod tests {
             assert_eq!(p, &payloads[i], "payload {i} recovered");
         }
     }
+
+    /// A synthetic 49-bit AMBE 2450 frame (`ambe_d` order, one bit per byte):
+    /// `b0` picks w0/L, `b1` the V/UV vector, the rest a deterministic pattern.
+    fn ambe_frame(b0: u8, b1: u8, seed: u32) -> [u8; udmr::ambe::INFO_BITS] {
+        let mut d = [0u8; udmr::ambe::INFO_BITS];
+        let mut x = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        for bit in d.iter_mut() {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *bit = ((x >> 16) & 1) as u8;
+        }
+        for j in 0..4 {
+            d[j] = (b0 >> (3 - j)) & 1;
+        }
+        for j in 0..3 {
+            d[37 + j] = (b0 >> (2 - j)) & 1;
+        }
+        for j in 0..4 {
+            d[4 + j] = (b1 >> (4 - j)) & 1;
+        }
+        d[35] = b1 & 1;
+        d
+    }
+
+    /// Three 49-bit AMBE frames as one burst's 27 bytes of 72-bit coded frames.
+    fn dmr_payload(frames: &[[u8; udmr::ambe::INFO_BITS]; 3]) -> [u8; DMR_BYTES] {
+        let mut payload = [0u8; DMR_BYTES];
+        for (i, f) in frames.iter().enumerate() {
+            let coded = udmr::ambe::encode_frame(f);
+            payload[i * udmr::ambe::FRAME_BYTES..(i + 1) * udmr::ambe::FRAME_BYTES].copy_from_slice(&coded);
+        }
+        payload
+    }
+
+    /// An outbound slot's 288 bits as 144 dibits.
+    fn slot_dibits(slot: &udmr::OutboundSlot) -> Vec<u8> {
+        let bytes = slot.to_bytes();
+        let mut bits = Vec::with_capacity(udmr::SLOT_BITS);
+        for i in 0..udmr::SLOT_BITS {
+            bits.push((bytes[i / 8] >> (7 - i % 8)) & 1);
+        }
+        bits.chunks_exact(2).map(|c| (c[0] << 1) | c[1]).collect()
+    }
+
+    fn bs_cach() -> udmr::Cach {
+        udmr::Cach {
+            access: udmr::AccessType::Busy,
+            channel: udmr::TdmaChannel::Two,
+            lcss: udmr::Lcss::Single,
+            payload: 0x42,
+        }
+    }
+
+    /// An outbound slot with a voice sync burst (burst A of a superframe).
+    fn bs_voice_slot(payload: &[u8; DMR_BYTES], kind: udmr::Kind) -> udmr::OutboundSlot {
+        let burst = udmr::Burst::voice_with_sync(udmr::Bits::new(payload, udmr::VOCODER_BITS), kind).expect("a voice burst");
+        udmr::OutboundSlot::new(bs_cach(), burst)
+    }
+
+    /// An outbound slot with embedded signalling (bursts B..F of a superframe).
+    fn bs_emb_slot(payload: &[u8; DMR_BYTES], cc: u8, lcss: udmr::Lcss, seed: u8) -> udmr::OutboundSlot {
+        let mut lc = udmr::BitBuf::<4>::new();
+        for i in 0..32 {
+            lc.push(((seed as usize + i) % 2) == 0);
+        }
+        let emb = udmr::Emb::new(cc, lcss);
+        let burst = udmr::Burst::voice_with_emb(udmr::Bits::new(payload, udmr::VOCODER_BITS), &emb, lc.bits())
+            .expect("a voice burst with embedded signalling");
+        udmr::OutboundSlot::new(bs_cach(), burst)
+    }
+
+    /// A DMR transmission at 24 kHz: the standard preamble, then `dibits`
+    /// through u4fsk's modulator, and silence for the matched filter's tail.
+    fn dmr_audio(dibits: &[u8]) -> Vec<i16> {
+        use u4fsk::{DibitMap, Modulator, TxConfig};
+
+        fn samples(syms: &[i8], cfg: TxConfig) -> Vec<i16> {
+            let mut m = Modulator::new(cfg);
+            let mut out = vec![0i16; syms.len() * m.samples_per_symbol() + m.tail_samples()];
+            let mut n = m.push(syms, &mut out);
+            n += m.flush(&mut out[n..]);
+            out.truncate(n);
+            out
+        }
+        let cfg = TxConfig::dmr(24_000);
+        let preamble: Vec<i8> = (0..192).map(|i| if i % 2 == 0 { 3 } else { -3 }).collect();
+        let syms: Vec<i8> = dibits.iter().map(|&d| DibitMap::DMR.symbol(d)).collect();
+        let mut out = samples(&preamble, cfg);
+        out.extend(samples(&syms, cfg));
+        out.extend(core::iter::repeat(0i16).take(16 * (cfg.rate_hz / 4800) as usize));
+        out
+    }
+
+    /// A synthetic DMR voice burst (three AMBE frames -> 72-bit FEC frames ->
+    /// `voice_with_sync` -> outbound slot with CACH) through the DMR decoder:
+    /// `DmrFrame.voice` carries the 216 vocoder bits, `decode_dmr_burst` gives
+    /// 480 samples and `Pcm::push` requests the audio route.
+    #[test]
+    fn dmr_voice_burst_decodes_pcm_and_requests_route() {
+        use crate::decoders::{Decoder, DmrData, Found};
+        use udmr::Kind;
+
+        let frames = [
+            ambe_frame(20, 0x00, 0x1000_0001),
+            ambe_frame(40, 0x15, 0x1000_0002),
+            ambe_frame(60, 0x0A, 0x1000_0003),
+        ];
+        let payload = dmr_payload(&frames);
+        let slot = bs_voice_slot(&payload, Kind::BsVoice);
+        let audio = dmr_audio(&slot_dibits(&slot));
+
+        let mut d = Decoder::dmr();
+        let mut voices: Vec<[u8; DMR_BYTES]> = Vec::new();
+        for block in audio.chunks(192) {
+            d.push(block, |f| {
+                if let Found::Dmr(f) = f {
+                    assert_eq!(f.data, DmrData::Voice);
+                    if let Some(v) = f.voice {
+                        voices.push(v);
+                    }
+                }
+            });
+        }
+        assert_eq!(voices.len(), 1, "one voice burst came through");
+        assert_eq!(voices[0], payload, "the 216 vocoder bits came back (FEC undone)");
+        let (decoded, errs) = udmr::ambe::decode_burst(&voices[0]);
+        assert_eq!(errs, 0);
+        assert_eq!(decoded, frames);
+
+        let mut dec = umbelib::Ambe2450::new();
+        let mut out = [0i16; DMR_SAMPLES];
+        assert_eq!(decode_dmr_burst(&mut dec, &voices[0], &mut out), DMR_SAMPLES);
+        let mut refd = umbelib::Ambe2450::new();
+        let mut want = [0i16; DMR_SAMPLES];
+        for (i, f) in frames.iter().enumerate() {
+            let mut pcm = [0i16; SAMPLES];
+            refd.decode(f, &mut pcm);
+            want[i * SAMPLES..(i + 1) * SAMPLES].copy_from_slice(&pcm);
+        }
+        assert_eq!(out, want, "decode_dmr_burst matches AMBE 2450 frame by frame");
+        assert!(out.iter().any(|&s| s != 0), "the synthetic frames produce audio");
+
+        let mut pcm = pcm();
+        pcm.push(&out);
+        assert!(pcm.route(), "the DMR voice route was requested");
+        let mut pcm48 = vec![0i16; DMR_SAMPLES * 6];
+        assert_eq!(pcm.fill(&mut pcm48), DMR_SAMPLES * 6, "a DMR burst at 48 kHz");
+        assert!(pcm48.iter().any(|&s| s != 0), "decoded samples came out");
+    }
+
+    /// A data burst (CSBK) through the DMR decoder hands over no vocoder bits:
+    /// `voice` is `None`, so the voice path is never fed data bursts.
+    #[test]
+    fn dmr_data_burst_has_no_voice() {
+        use crate::decoders::{Decoder, DmrData, Found};
+        use udmr::cach::{AccessType, Cach, Lcss, TdmaChannel};
+        use udmr::csbk::ServiceOptions;
+        use udmr::{Csbk, Kind, Pdu};
+
+        let cach = Cach { access: AccessType::Busy, channel: TdmaChannel::One, lcss: Lcss::Single, payload: 0x11 };
+        let call = Csbk::new(Pdu::UuVoiceRequest { service: ServiceOptions::default(), target: 0x00AB_CDEF, source: 0x0000_1234 });
+        let slot = udmr::OutboundSlot::new(cach, call.to_burst(5, Kind::BsData).expect("a CSBK burst"));
+        let audio = dmr_audio(&slot_dibits(&slot));
+
+        let mut d = Decoder::dmr();
+        let mut dmr = 0;
+        for block in audio.chunks(192) {
+            d.push(block, |f| {
+                if let Found::Dmr(f) = f {
+                    dmr += 1;
+                    assert!(matches!(f.data, DmrData::Csbk { .. }), "a CSBK: {:?}", f.data);
+                    assert!(f.voice.is_none(), "a data burst carries no vocoder bits");
+                }
+            });
+        }
+        assert_eq!(dmr, 1, "the CSBK burst came through");
+    }
+
+    /// A superframe A..F: burst A's voice sync, then five embedded-signalling
+    /// bursts 288 dibits apart (144 dibits of slot, 144 of the other channel's
+    /// slot), every one carrying three coded AMBE frames.  All six come through
+    /// with their vocoder bits, the embedded bursts' EMB says colour code 4, and
+    /// each burst decodes and plays out in order.
+    #[test]
+    fn dmr_voice_superframe_embedded_bursts_decode() {
+        use crate::decoders::{Decoder, DmrData, Found};
+        use udmr::Kind;
+
+        let mut expected: Vec<[u8; DMR_BYTES]> = Vec::new();
+        let mut frames_all = Vec::new();
+        let mut dibits = Vec::new();
+        for b in 0..6usize {
+            let frames = [
+                ambe_frame((10 + b * 9) as u8, ((b * 5) % 32) as u8, 0x2000_0000 + b as u32 * 3),
+                ambe_frame((20 + b * 7) as u8, (((b + 1) * 5) % 32) as u8, 0x2000_0001 + b as u32 * 3),
+                ambe_frame((30 + b * 5) as u8, (((b + 2) * 5) % 32) as u8, 0x2000_0002 + b as u32 * 3),
+            ];
+            let payload = dmr_payload(&frames);
+            expected.push(payload);
+            frames_all.push(frames);
+            let slot = if b == 0 {
+                bs_voice_slot(&payload, Kind::BsVoice)
+            } else {
+                bs_emb_slot(&payload, 4, if b == 5 { udmr::Lcss::Last } else { udmr::Lcss::Continuation }, b as u8)
+            };
+            let mut sd = slot_dibits(&slot);
+            // The other timeslot carries a cycle through the four levels instead of silence: on air both
+            // timeslots are modulated, and a constant symbol run for 30 ms lets the demodulator's drift
+            // its level and clock recovery (this test heard errors in bursts D to F with zeros there, and
+            // an alternating two-dibit filler is a steady DC level that pulls the same way).
+            sd.extend((0..144).map(|i| (i % 4) as u8));
+            dibits.extend_from_slice(&sd);
+        }
+        let audio = dmr_audio(&dibits);
+
+        let mut d = Decoder::dmr();
+        let mut found: Vec<[u8; DMR_BYTES]> = Vec::new();
+        let mut ccs = Vec::new();
+        for block in audio.chunks(192) {
+            d.push(block, |f| {
+                if let Found::Dmr(f) = f {
+                    assert_eq!(f.data, DmrData::Voice);
+                    ccs.push(f.cc);
+                    found.push(f.voice.expect("a voice burst's vocoder bits"));
+                }
+            });
+        }
+        assert_eq!(found.len(), 6, "bursts A..F all came through");
+        assert_eq!(&ccs[1..], &[4; 5], "bursts B..F carry colour code 4 in their EMB");
+        std::println!("expected {:?}", expected);
+        std::println!("found {:?}", found);
+        for (i, payload) in expected.iter().enumerate() {
+            assert_eq!(&found[i], payload, "burst {i} vocoder bits");
+            let (decoded, errs) = udmr::ambe::decode_burst(&found[i]);
+            assert_eq!(errs, 0);
+            assert_eq!(&decoded, &frames_all[i]);
+        }
+
+        // The six bursts through the AMBE 2450 decoder and the PCM ring, in
+        // order: each 60 ms burst gives 480 samples and 2,880 at 48 kHz.
+        let mut dec = umbelib::Ambe2450::new();
+        let mut refd = umbelib::Ambe2450::new();
+        let mut pcm = pcm();
+        for (i, frames) in frames_all.iter().enumerate() {
+            let mut out = [0i16; DMR_SAMPLES];
+            assert_eq!(decode_dmr_burst(&mut dec, &found[i], &mut out), DMR_SAMPLES);
+            let mut want = [0i16; DMR_SAMPLES];
+            for (k, f) in frames.iter().enumerate() {
+                let mut p = [0i16; SAMPLES];
+                refd.decode(f, &mut p);
+                want[k * SAMPLES..(k + 1) * SAMPLES].copy_from_slice(&p);
+            }
+            assert_eq!(out, want, "burst {i} decoded samples");
+            pcm.push(&out);
+            assert!(pcm.route(), "burst {i} requests the route");
+            let mut pcm48 = vec![0i16; DMR_SAMPLES * 6];
+            assert_eq!(pcm.fill(&mut pcm48), DMR_SAMPLES * 6, "burst {i} at 48 kHz");
+        }
+    }
 }

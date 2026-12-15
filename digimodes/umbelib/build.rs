@@ -106,6 +106,11 @@ fn main() {
             "-fno-strict-aliasing",
             "-fstack-usage",
             "-DNDEBUG",
+            // Firmware DMR voice always synthesises at mbelib's default unvoiced quality (3): fixing it at
+            // compile time lets GCC drop the generic u[64]/u2[64] branches, shrinking mbe_synthesizeSpeechf
+            // from 4,360 B to 1,916 B and its stack from 1,704 B (the generic arrays).  The host build
+            // leaves the argument runtime-selectable for the equivalence tests.
+            "-DUMBELIB_UVQ=3",
             "-fsingle-precision-constant",
             "-fno-math-errno",
             // The firmware has no C libm: route every libm call to the

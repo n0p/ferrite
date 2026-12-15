@@ -1,14 +1,18 @@
-//! Private experimental M17 voice (feature `voice`).
+//! Private experimental M17 and DMR voice (feature `voice`).
 //!
-//! **Receive.** The M17 decoder's voice stream payloads come from the DSP task
-//! on [`RX`].  The thread-mode [`task`] decodes them with Codec 2 3200 (two
-//! 20 ms frames per 16-byte payload, or one for `voice + data`) into the 8 kHz
-//! [`PCM`] ring; the DSP task upsamples it 6x (linear interpolation) to DAC1 and
-//! drives the audio route (PC12 low, PB8/PE4 amplifier, PE1 unmuted, PE9
-//! speaker; restored at EOS or when the squelch closes).  The codec state lives
-//! in BSS ([`CODEC`], about 11 KB), initialised once at boot; the voice task is
-//! its only user after start-up, so its ~10 KB codec stack never runs in
-//! interrupt context or on the DSP task's stack.
+//! **Receive.** The decoder's voice payloads come from the DSP task on [`RX`]:
+//! M17 stream payloads (40 ms each) and DMR voice bursts (216 vocoder bits,
+//! three AMBE+2 frames, 60 ms each).  The thread-mode [`task`] decodes M17
+//! payloads with Codec 2 3200 (two 20 ms frames per 16-byte payload, or one for
+//! `voice + data`) and DMR bursts with AMBE 2450 ([`ferrite_core::voice::decode_dmr_burst`]:
+//! FEC 72->49 per frame then synthesis) into the 8 kHz [`PCM`] ring; the DSP
+//! task upsamples it 6x (linear interpolation) to DAC1 and drives the audio
+//! route (PC12 low, PB8/PE4 amplifier, PE1 unmuted, PE9 speaker; restored at
+//! EOS or when the squelch closes).  The two codecs share one BSS arena
+//! ([`ARENA`], about 11 KB, Codec 2 3200's size; AMBE 2450's 3,496 B fit
+//! inside), initialised at boot and reinitialised on each switch of owner; the
+//! voice task is its only user after start-up, so its ~10 KB codec stack never
+//! runs in interrupt context or on the DSP task's stack.
 //!
 //! **Transmit.** The microphone path is the idle BK4829's microphone codec
 //! (the chip that is not transmitting): `REG_30 = 0x0306` (TX DSP, AF DAC and
@@ -47,18 +51,59 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::channel::Channel;
 #[cfg(feature = "tx")]
 use embassy_sync::signal::Signal;
-use ferrite_core::voice::{decode_payload, Pcm, PAYLOAD_SAMPLES};
+use ferrite_core::voice::{decode_dmr_burst, decode_payload, Pcm, DMR_BYTES, DMR_SAMPLES, PAYLOAD_SAMPLES};
 use ucodec2::Codec2_3200;
 
-/// AMBE 2450 decoder state size for the DMR RX path (umbelib, ISC), wired by
-/// the `voice` feature.  Built now so the crate is compiled for the radio
-/// target; the state is not yet placed in BSS and no DMR RX path calls it.
-#[allow(dead_code)]
-const AMBE2450_STATE_BYTES: usize = umbelib::Ambe2450::STATE_BYTES;
+/// The shared codec arena: Codec 2 3200's state (and so the larger of the two
+/// codecs' state sizes).  `Ambe2450::STATE_BYTES` (3,496 B) fits inside it.
+const ARENA_BYTES: usize = (Codec2_3200::STATE_BYTES + 7) & !7;
+const _: () = assert!(core::mem::size_of::<Codec2_3200>() <= ARENA_BYTES);
+const _: () = assert!(core::mem::size_of::<umbelib::Ambe2450>() <= ARENA_BYTES);
+const _: () = assert!(core::mem::align_of::<umbelib::Ambe2450>() <= 8);
+const _: () = assert!(core::mem::align_of::<Codec2_3200>() <= 8);
 
-/// The codec state (about 11 KB of RAM: `Codec2_3200::STATE_BYTES`).  Kept in
-/// BSS; initialised once at boot, then owned by the voice task.
-pub static mut CODEC: Codec2_3200 = Codec2_3200::zeroed();
+/// Codec state, about 11 KB of RAM: Codec 2 3200 for M17 and AMBE 2450 for DMR,
+/// one at a time.  Kept in BSS; initialised once at boot for M17 decode, then
+/// reinitialised by the voice task whenever it hands the arena to the other
+/// codec ([`Owner`]).  The voice task is its only user after start-up, so its
+/// ~10 KB codec stack never runs in interrupt context or on the DSP task's stack.
+#[repr(C, align(8))]
+struct Arena([u8; ARENA_BYTES]);
+static mut ARENA: Arena = Arena([0; ARENA_BYTES]);
+
+/// Which codec currently owns the shared arena.  Switching reinitialises the
+/// codec that takes it (Codec 2 3200 leaves decode state for encode state and
+/// back; AMBE 2450 starts fresh from its seed when DMR replaces either).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// Codec 2 3200 in decoder state (boot leaves it here).
+    M17Decode,
+    /// Codec 2 3200 in encoder state (M17 voice TX).
+    M17Encode,
+    /// AMBE 2450 (DMR voice RX).
+    Dmr,
+}
+
+/// The arena as Codec 2 3200's state.
+///
+/// SAFETY: only boot (single-threaded) or the voice task uses the arena, and
+/// the `Owner` token on the voice task says which codec is live.
+#[inline(always)]
+unsafe fn codec2_mut() -> &'static mut Codec2_3200 {
+    // SAFETY: the arena is 8-byte aligned and at least `size_of::<Codec2_3200>()`
+    // bytes; the caller holds the single owner token.
+    unsafe { &mut *(core::ptr::addr_of_mut!(ARENA) as *mut Codec2_3200) }
+}
+
+/// The arena as the AMBE 2450 decoder's state.
+///
+/// SAFETY: as [`codec2_mut`], with `Owner::Dmr` holding the token.
+#[inline(always)]
+unsafe fn ambe_mut() -> &'static mut umbelib::Ambe2450 {
+    // SAFETY: the arena is 8-byte aligned and at least
+    // `size_of::<Ambe2450>()` bytes; the caller holds the single owner token.
+    unsafe { &mut *(core::ptr::addr_of_mut!(ARENA) as *mut umbelib::Ambe2450) }
+}
 
 /// The 8 kHz PCM ring and route request (shared: voice task pushes/reads, DSP fills/pushes).
 static PCM: Mutex<M, RefCell<Pcm>> = Mutex::new(RefCell::new(Pcm::new()));
@@ -66,16 +111,21 @@ static PCM: Mutex<M, RefCell<Pcm>> = Mutex::new(RefCell::new(Pcm::new()));
 /// The DAC1-to-speaker route is up (the Radio task's `speaker()` leaves the amp alone meanwhile).
 static ROUTE: AtomicBool = AtomicBool::new(false);
 
-/// One M17 voice stream frame for the voice task.
+/// One frame for the voice task: an M17 stream payload or a DMR voice burst.
 #[derive(Clone, Copy)]
-pub struct VoiceFrame {
-    pub payload: [u8; 16],
-    /// `DATA_TYPE_VOICE_DATA`: only the first 8 bytes are voice.
-    pub voice_data: bool,
-    pub end: bool,
+pub enum VoiceFrame {
+    /// An M17 stream frame's 16-byte payload.
+    M17 {
+        payload: [u8; 16],
+        /// `DATA_TYPE_VOICE_DATA`: only the first 8 bytes are voice.
+        voice_data: bool,
+        end: bool,
+    },
+    /// A DMR voice burst's 216 vocoder bits, VS(215) first (three 72-bit AMBE+2 frames).
+    Dmr { payload: [u8; DMR_BYTES] },
 }
 
-/// M17 voice payloads waiting for the voice task: two deep (a frame is 40 ms).
+/// Voice frames waiting for the voice task: two deep (40 ms of M17, 120 ms of DMR).
 pub static RX: Channel<M, VoiceFrame, 2> = Channel::new();
 
 /// Wakes the voice task for transmit work (microphone samples, EOS, abort).
@@ -127,16 +177,21 @@ static TX_ABORT: AtomicBool = AtomicBool::new(false);
 /// start, with the feature enabled.
 pub fn boot() {
     // SAFETY: start-up is single-threaded here, before any executor or
-    // interrupt can touch CODEC.
+    // interrupt can touch the arena.
     unsafe {
-        let codec = &mut *core::ptr::addr_of_mut!(CODEC);
-        codec.init();
+        codec2_mut().init();
     }
 }
 
 /// Hand an M17 voice payload from the DSP decoder callback to the voice task.
 pub fn send(payload: &[u8; 16], voice_data: bool, end: bool) {
-    let _ = RX.try_send(VoiceFrame { payload: *payload, voice_data, end });
+    let _ = RX.try_send(VoiceFrame::M17 { payload: *payload, voice_data, end });
+}
+
+/// Hand a DMR voice burst from the DSP decoder callback to the voice task.
+/// Called from interrupt context: `try_send` only, no decoding here.
+pub fn send_dmr(payload: &[u8; DMR_BYTES]) {
+    let _ = RX.try_send(VoiceFrame::Dmr { payload: *payload });
 }
 
 /// The route is needed by the DSP task now.
@@ -303,17 +358,17 @@ fn tx_commit(end: bool) {
 /// its own frame, off the task future.
 #[cfg(feature = "tx")]
 #[inline(never)]
-fn tx_encode_one(codec_tx: &mut bool, end: bool) -> Option<[u8; ferrite_core::voice::M17_PAYLOAD_BYTES]> {
+fn tx_encode_one(owner: &mut Owner, end: bool) -> Option<[u8; ferrite_core::voice::M17_PAYLOAD_BYTES]> {
     let mut pcm = [0i16; PAYLOAD_SAMPLES];
     let n = PCM.lock(|p| p.borrow_mut().pop_mic(&mut pcm));
     if !end && n < PAYLOAD_SAMPLES {
         return None;
     }
-    // SAFETY: only the voice task uses CODEC after boot's initialisation.
-    let codec = unsafe { &mut *core::ptr::addr_of_mut!(CODEC) };
-    if !*codec_tx {
+    // SAFETY: only the voice task uses the arena after boot's initialisation.
+    let codec = unsafe { codec2_mut() };
+    if *owner != Owner::M17Encode {
         codec.init();
-        *codec_tx = true;
+        *owner = Owner::M17Encode;
     }
     let voice = ferrite_core::voice::encode_voice_samples(codec, &pcm);
     let lsf = TX_STATE.lock(|s| s.borrow().lsf);
@@ -325,7 +380,7 @@ fn tx_encode_one(codec_tx: &mut bool, end: bool) -> Option<[u8; ferrite_core::vo
 /// frames and pushes them to the generator's queue; on PTT release pads and
 /// sends the EOS frame.  Runs on the thread-mode task, never in an interrupt.
 #[cfg(feature = "tx")]
-async fn tx_pump(codec_tx: &mut bool) {
+async fn tx_pump(owner: &mut Owner) {
     loop {
         if TX_ABORT.load(Relaxed) {
             TX_STATE.lock(|s| {
@@ -340,11 +395,11 @@ async fn tx_pump(codec_tx: &mut bool) {
         let end = TX_END.load(Relaxed);
         let end_sent = TX_STATE.lock(|s| s.borrow().end_sent);
         if avail >= PAYLOAD_SAMPLES {
-            let Some(payload) = tx_encode_one(codec_tx, false) else { return };
-            wait_queue_space(payload, false, codec_tx).await;
+            let Some(payload) = tx_encode_one(owner, false) else { return };
+            wait_queue_space(payload, false, owner).await;
         } else if end && !end_sent {
-            let Some(payload) = tx_encode_one(codec_tx, true) else { return };
-            wait_queue_space(payload, true, codec_tx).await;
+            let Some(payload) = tx_encode_one(owner, true) else { return };
+            wait_queue_space(payload, true, owner).await;
             return;
         } else {
             return;
@@ -356,7 +411,7 @@ async fn tx_pump(codec_tx: &mut bool) {
 async fn wait_queue_space(
     payload: [u8; ferrite_core::voice::M17_PAYLOAD_BYTES],
     end: bool,
-    _codec_tx: &mut bool,
+    _owner: &mut Owner,
 ) {
     loop {
         if TX_ABORT.load(Relaxed) {
@@ -379,37 +434,59 @@ async fn wait_queue_space(
 /// Decode one frame into 8 kHz PCM and push it into the ring (in its own
 /// frame: its buffers live on the voice task's stack, not in the task future).
 #[inline(never)]
-fn handle(f: &VoiceFrame, codec_tx: &mut bool) {
-    let mut pcm = [0i16; PAYLOAD_SAMPLES];
-    // SAFETY: called only by the voice task after boot's initialisation; CODEC
-    // is its single owner from then on.
-    let codec = unsafe { &mut *core::ptr::addr_of_mut!(CODEC) };
-    if *codec_tx {
-        codec.init(); // TX left the codec in encoder state: re-prime for decode
-        *codec_tx = false;
-    }
-    let n = decode_payload(codec, &f.payload, f.voice_data, &mut pcm);
-    PCM.lock(|p| {
-        let mut p = p.borrow_mut();
-        p.push(&pcm[..n]);
-        if f.end {
-            p.end();
+fn handle(f: &VoiceFrame, owner: &mut Owner) {
+    match *f {
+        VoiceFrame::M17 { payload, voice_data, end } => {
+            let mut pcm = [0i16; PAYLOAD_SAMPLES];
+            // SAFETY: called only by the voice task after boot's initialisation;
+            // the arena is its single owner from then on.
+            let codec = unsafe { codec2_mut() };
+            if *owner != Owner::M17Decode {
+                codec.init(); // TX or DMR left the arena in another state: re-prime for M17 decode
+                *owner = Owner::M17Decode;
+            }
+            let n = decode_payload(codec, &payload, voice_data, &mut pcm);
+            PCM.lock(|p| {
+                let mut p = p.borrow_mut();
+                p.push(&pcm[..n]);
+                if end {
+                    p.end();
+                }
+            });
         }
-    });
+        VoiceFrame::Dmr { payload } => handle_dmr(&payload, owner),
+    }
+}
+
+/// Decode one DMR voice burst (27 bytes, three AMBE+2 frames) into 480 8 kHz
+/// samples and push them into the PCM ring.  Out of line: its buffers and the
+/// AMBE 2450 decoder stack live on the voice task's stack, not in the task future.
+#[inline(never)]
+fn handle_dmr(payload: &[u8; DMR_BYTES], owner: &mut Owner) {
+    let mut pcm = [0i16; DMR_SAMPLES];
+    // SAFETY: called only by the voice task; the arena is its single owner.
+    let ambe = unsafe { ambe_mut() };
+    if *owner != Owner::Dmr {
+        ambe.init();
+        *owner = Owner::Dmr;
+    }
+    let n = decode_dmr_burst(ambe, payload, &mut pcm);
+    PCM.lock(|p| p.borrow_mut().push(&pcm[..n]));
 }
 
 /// The voice task (thread-mode executor): M17 voice payloads decoded with
-/// Codec 2 3200 into the PCM ring, and with `tx` the microphone frames encoded
-/// and queued for the M17 voice generator.  Its ~10 KB codec stack never runs in
+/// Codec 2 3200 and DMR voice bursts decoded with AMBE 2450 (the two share one
+/// arena) into the PCM ring, and with `tx` the microphone frames encoded and
+/// queued for the M17 voice generator.  Its ~10 KB codec stack never runs in
 /// interrupt context, so it cannot nest on the UI task's stack or slow the DSP
 /// task's capture and DAC halves.
 #[embassy_executor::task]
 pub async fn task() {
-    let mut codec_tx = false;
+    let mut owner = Owner::M17Decode;
     loop {
         #[cfg(feature = "tx")]
         if tx_running() {
-            tx_pump(&mut codec_tx).await;
+            tx_pump(&mut owner).await;
         }
         #[cfg(feature = "tx")]
         let wake = TX_WAKE.wait();
@@ -421,7 +498,7 @@ pub async fn task() {
                 if tx_running() {
                     continue; // stale RX frame while transmitting: the codec is encoding
                 }
-                handle(&f, &mut codec_tx);
+                handle(&f, &mut owner);
             }
             Either::Second(()) => {}
         }

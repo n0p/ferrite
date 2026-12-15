@@ -94,6 +94,11 @@ SECTIONS
     *(.text.*12ferrite_core3sat4look4gmst*);
     *(.text.*12ferrite_core3sat5fmath*);
     *(.text.*12ferrite_core3sat4pass*);
+    /* AMBE 2450 synthesis (umbelib, voice feature only): the hot loop of DMR voice receive, about 109,000
+     * instructions per 20 ms frame (worst frame seen 850,000 for the whole decode). The rest of umbelib
+     * (the parameter decode, the bit unpacking, the oscillator init helpers and the FEC) runs in the slow
+     * flash, where its wait states cost a fraction of the 60 ms a DMR burst carries. */
+    *(.text.mbe_synthesizeSpeechf);
     . = ALIGN(4);
     __efast_ui = .;
   } > FLASH
@@ -127,6 +132,14 @@ SECTIONS
      * patterns match nothing in a build without `voice`, so the layout there is unchanged. */
     *(.rodata.nlp_fir);
     *(.rodata.ge_coeff);
+    /* AMBE 2450 tables (umbelib, voice feature only): the 2450 parameter tables and the two window
+     * tables read by the parameter decode, about 13.5 KB, none of them touched per sample. */
+    *(.rodata.Ambe*);
+    *(.rodata.Ws);
+    *(.rodata.Ws48k);
+    /* DMR AMBE FEC tables (udmr::ambe, voice feature only): the Golay syndrome table, 4 KB, and the
+     * four 36-byte deinterleave schedules. */
+    *(.rodata.*4udmr4ambe*);
     . = ALIGN(4);
     __eslow_rodata = .;
   } > FLASH
@@ -226,7 +239,19 @@ SECTIONS
     *(.text.*7ferrite5voice11___task_task*);
     *(.text.*7ferrite5voice13tx_encode_one*);
     *(.text.*7ferrite5voice16wait_queue_space*);
+    /* The Radio task's digital-mode handlers (voice and data rings; thread mode, at most once a
+     * received frame): the DMR voice burst decode and the SMS assembly. */
+    *(.text.*5radio4digi*);
     *(.text.*7ferrite5voice6handle*);
+    *(.text.*7ferrite5voice10handle_dmr*);
+    /* AMBE 2450 decode and its wrapper (umbelib, voice feature only): the parameter decode and the bit
+     * unpacking run in the voice task, thread mode, once per 20 ms frame; the synthesis loop stays fast
+     * above. The math shims (umbelib_cosf and company) stay fast too: the synthesis calls them. */
+    *(.text.mbe_*);
+    *(.text.umbelib_decode);
+    *(.text.umbelib_init);
+    *(.text.umbelib_state_size);
+    *(.text.*7umbelib?*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
     . = ALIGN(4);
