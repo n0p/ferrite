@@ -50,6 +50,12 @@ use embassy_sync::signal::Signal;
 use ferrite_core::voice::{decode_payload, Pcm, PAYLOAD_SAMPLES};
 use ucodec2::Codec2_3200;
 
+/// AMBE 2450 decoder state size for the DMR RX path (umbelib, ISC), wired by
+/// the `voice` feature.  Built now so the crate is compiled for the radio
+/// target; the state is not yet placed in BSS and no DMR RX path calls it.
+#[allow(dead_code)]
+const AMBE2450_STATE_BYTES: usize = umbelib::Ambe2450::STATE_BYTES;
+
 /// The codec state (about 11 KB of RAM: `Codec2_3200::STATE_BYTES`).  Kept in
 /// BSS; initialised once at boot, then owned by the voice task.
 pub static mut CODEC: Codec2_3200 = Codec2_3200::zeroed();

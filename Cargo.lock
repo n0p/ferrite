@@ -401,6 +401,7 @@ dependencies = [
  "st7789",
  "ucodec2",
  "ufmt",
+ "umbelib",
  "uradio-bus",
  "usstv",
  "w25q",
@@ -1430,6 +1431,13 @@ dependencies = [
 [[package]]
 name = "um17"
 version = "0.1.0"
+
+[[package]]
+name = "umbelib"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "unicode-ident"
