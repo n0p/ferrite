@@ -30,6 +30,8 @@ mod ring;
 mod sat;
 mod store;
 mod tasks;
+#[cfg(feature = "voice")]
+mod voice;
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
 use cortex_m_rt::{entry, exception, ExceptionFrame};
@@ -231,6 +233,9 @@ fn main() -> ! {
         board::stopped();
     }
     hal::time::us_init();
+
+    #[cfg(feature = "voice")]
+    voice::boot();
 
     hal::sys::paint_stack();
     hal::sys::wake_on_pending();

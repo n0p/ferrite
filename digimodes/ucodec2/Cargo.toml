@@ -1,0 +1,22 @@
+[package]
+name = "ucodec2"
+version = "0.1.0"
+edition.workspace = true
+# This crate vendors Codec 2 1.2.0 (LGPL-2.1).  Private experimental use only;
+# see README.md: do not distribute.  Not part of Console/wasm builds.
+license = "LGPL-2.1-only"
+readme = "README.md"
+repository.workspace = true
+description = "Codec 2 3200 (LGPL-2.1) for the RT-950 Pro firmware: no_std wrapper around a trimmed, allocation-free codec2 1.2.0 with constrained RAM and stack."
+keywords = ["ham-radio", "no-std", "embedded"]
+categories = ["embedded", "no-std"]
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[target.'cfg(target_os = "none")'.dependencies]
+libm = "0.2"
+
+[lints]
+workspace = true

@@ -117,6 +117,9 @@ SECTIONS
     *(.rodata..Lswitch.table.*11ferrite_app*);
     *(.rodata..Lswitch.table.*10ferrite_ui*);
     *(.rodata..Lswitch.table.*7ferrite5tasks2ui*);
+    /* Voice codec's math tables (Rust libm crate; voice feature only): cold
+     * enough for the slow flash, like the rest of libm. */
+    *(.rodata.*4libm*);
     . = ALIGN(4);
     __eslow_rodata = .;
   } > FLASH
@@ -193,6 +196,23 @@ SECTIONS
     /* The band scope's and home strip's step (SCOPE-4, MODE-5): once a point, at least 2 ms apart, the Radio
      * task's; the BK4829 writes it calls stay fast. */
     *(.text.*5Radio10scope_tick*);
+    /* Voice codec's C math shims and Rust libm (voice feature only): codec2
+     * 3200's sin/cos/atan2/powf/exp/log. Slow flash wait states only cost a
+     * fraction of the 20 ms frame; keeps the fast flash inside its budget. */
+    *(.text.*4libm*);
+    *(.text.sinf);
+    *(.text.cosf);
+    *(.text.atan2f);
+    *(.text.acosf);
+    *(.text.sqrtf);
+    *(.text.floorf);
+    *(.text.ceilf);
+    *(.text.fabsf);
+    *(.text.roundf);
+    *(.text.powf);
+    *(.text.log10f);
+    *(.text.logf);
+    *(.text.expf);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
     . = ALIGN(4);

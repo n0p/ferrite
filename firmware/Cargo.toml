@@ -53,6 +53,11 @@ clock-144 = []
 clock-192 = []
 clock-240 = []
 
+# Private experimental voice branch: links the Codec 2 3200 crate (ucodec2,
+# LGPL-2.1, private use only) into the firmware.  Not enabled by default or by
+# tx/tx-bench; the M17 audio path is not wired yet (firmware/src/voice.rs).
+voice = ["dep:ucodec2"]
+
 [dependencies]
 ferrite-core.workspace = true
 usstv.workspace = true
@@ -76,6 +81,7 @@ embassy-futures = "0.1"
 embassy-time = "0.5"
 embassy-time-driver = { version = "0.2", features = ["tick-hz-2_000"] }
 embassy-time-queue-utils = "0.3"
+ucodec2 = { path = "../digimodes/ucodec2", optional = true }
 
 [lints]
 workspace = true
