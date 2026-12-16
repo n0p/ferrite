@@ -31,6 +31,10 @@ pub const M17_DATA_TYPE_VOICE_DATA: u8 = 3;
 /// The PCM ring: two M17 voice frames (40 ms each), enough to ride out one
 /// late decode without dropping samples.
 pub const RING: usize = 2 * PAYLOAD_SAMPLES;
+/// How long (in 8 kHz input samples) the route may hold the last sample on an empty ring before it is released: 1 s.
+/// DMR has no EOS frame, so a DMR call ends when its bursts stop and the ring has been empty this long; M17's EOS
+/// still ends at once once the ring drains.
+pub const SILENT_SAMPLES: u32 = 8_000;
 
 /// The 8 kHz PCM ring and its 6x linear interpolator.
 ///
@@ -53,6 +57,8 @@ pub struct Pcm {
     /// The ring holds captured microphone samples for M17 voice TX (half-duplex with RX playback).
     mic: bool,
     dropped: u32,
+    /// Input ticks the ring has been empty while the route was up (the last sample held), up to [`SILENT_SAMPLES`].
+    silent: u32,
 }
 
 impl Pcm {
@@ -70,6 +76,7 @@ impl Pcm {
             ending: false,
             mic: false,
             dropped: 0,
+            silent: 0,
         }
     }
 
@@ -83,6 +90,7 @@ impl Pcm {
         self.route = false;
         self.ending = false;
         self.mic = false;
+        self.silent = 0;
     }
 
     /// Start capturing microphone samples into the ring (M17 voice TX): clears
@@ -168,6 +176,7 @@ impl Pcm {
         }
         self.route = true;
         self.ending = false;
+        self.silent = 0;
         for &s in samples {
             if self.len == RING {
                 self.rd = (self.rd + 1) % RING;
@@ -246,10 +255,20 @@ impl Pcm {
                     self.ending = false;
                     self.primed = false;
                     self.phase = 0;
+                    self.silent = 0;
                     break;
                 } else {
-                    // Underrun: hold the last sample until the next frame.
+                    // Underrun: hold the last sample until the next frame, but not forever: with no EOS (a DMR call
+                    // that ended, or a stream cut off) the route is released after SILENT_SAMPLES empty ticks.
                     self.prev = self.cur;
+                    self.silent += 1;
+                    if self.silent >= SILENT_SAMPLES {
+                        self.route = false;
+                        self.primed = false;
+                        self.phase = 0;
+                        self.silent = 0;
+                        break;
+                    }
                 }
             }
             let k = self.phase as i32;
@@ -498,7 +517,50 @@ mod tests {
         assert!(!p.route(), "disabled: frames are ignored");
     }
 
-    /// A synthetic M17 transmission (LSF stream voice + two stream frames with
+    /// A DMR call has no EOS frame: after the last burst the ring empties, the last sample is held for
+    /// [`SILENT_SAMPLES`], and then the route request is released, so the DSP task stops playback and restores the
+    /// audio route to the BK4829s.  A late burst restarts the whole wait.
+    #[test]
+    fn pcm_dmr_call_ends_after_silence() {
+        fn drain(p: &mut Pcm, mut samples: usize, out: &mut [i16; 128]) -> usize {
+            let mut got = 0;
+            while samples > 0 {
+                let want = samples.min(out.len());
+                let n = p.fill(&mut out[..want]);
+                if n == 0 {
+                    break;
+                }
+                samples -= n;
+                got += n;
+            }
+            got
+        }
+
+        let mut p = Pcm::new();
+        let out = &mut [0i16; 128];
+        let burst = [500i16; DMR_SAMPLES];
+        p.push(&burst);
+        assert!(p.route());
+        let want = (DMR_SAMPLES as usize + SILENT_SAMPLES as usize) * UPSAMPLE as usize;
+        let got = drain(&mut p, want + 4 * UPSAMPLE as usize, out);
+        assert!(!p.route(), "silence released the route");
+        assert!((got as i32 - want as i32).abs() <= 2 * UPSAMPLE, "held for about 1 s: {got} vs {want}");
+
+        // A burst before the timeout keeps the route up and resets the wait.
+        p.push(&burst);
+        assert!(p.route());
+        assert_eq!(drain(&mut p, (DMR_SAMPLES + SILENT_SAMPLES as usize / 2) * UPSAMPLE as usize, out), (DMR_SAMPLES + SILENT_SAMPLES as usize / 2) * UPSAMPLE as usize);
+        assert!(p.route(), "before the timeout");
+        p.push(&burst);
+        assert!(p.route(), "a late burst keeps the call up");
+        let half = (DMR_SAMPLES + SILENT_SAMPLES as usize / 2) * UPSAMPLE as usize;
+        assert_eq!(drain(&mut p, half, out), half);
+        assert!(p.route(), "not timed out yet after the reset");
+        p.stop();
+        assert!(!p.route());
+    }
+
+    /// A synthetic DMR transmission (LSF stream voice + two stream frames with
     /// Codec 2 3200 payloads) through the real decoder slot: the voice payloads
     /// come out, decode to PCM, request the route, and EOS releases it.
     #[test]
@@ -1001,5 +1063,80 @@ mod tests {
             let mut pcm48 = vec![0i16; DMR_SAMPLES * 6];
             assert_eq!(pcm.fill(&mut pcm48), DMR_SAMPLES * 6, "burst {i} at 48 kHz");
         }
+    }
+
+    /// The board's two AC-coupling high-passes (450 and 220 Hz, R16) close the DMR eye: a synthetic superframe
+    /// passed through them decodes nothing, and the receive coupling equaliser (poles moved to 15 Hz) restores it —
+    /// the root cause of the on-air DMR voice screen that stopped after one phantom superframe.
+    #[test]
+    fn dmr_needs_the_coupling_equaliser() {
+        use crate::audio::RxEq;
+        use crate::decoders::{Decoder, DmrData, Found};
+        use udmr::Kind;
+
+        struct Hp {
+            b0: f32,
+            b1: f32,
+            a1: f32,
+            x1: f32,
+            y1: f32,
+        }
+        impl Hp {
+            fn new(a_hz: f32) -> Self {
+                let k = 2.0 * 24_000.0; // the DSP task's 24 kHz decoder samples
+                let a = 2.0 * core::f32::consts::PI * a_hz;
+                Hp { b0: k / (k + a), b1: -k / (k + a), a1: (a - k) / (k + a), x1: 0.0, y1: 0.0 }
+            }
+            fn step(&mut self, x: f32) -> f32 {
+                let y = self.b0 * x + self.b1 * self.x1 - self.a1 * self.y1;
+                self.x1 = x;
+                self.y1 = y;
+                y
+            }
+        }
+
+        let mut dibits = Vec::new();
+        for b in 0..6usize {
+            let frames = [
+                ambe_frame((10 + b * 9) as u8, ((b * 5) % 32) as u8, 0x3000_0000 + b as u32 * 3),
+                ambe_frame((20 + b * 7) as u8, (((b + 1) * 5) % 32) as u8, 0x3000_0001 + b as u32 * 3),
+                ambe_frame((30 + b * 5) as u8, (((b + 2) * 5) % 32) as u8, 0x3000_0002 + b as u32 * 3),
+            ];
+            let payload = dmr_payload(&frames);
+            let slot = if b == 0 {
+                bs_voice_slot(&payload, Kind::BsVoice)
+            } else {
+                bs_emb_slot(&payload, 4, if b == 5 { udmr::Lcss::Last } else { udmr::Lcss::Continuation }, b as u8)
+            };
+            let mut sd = slot_dibits(&slot);
+            sd.extend((0..144).map(|i| (i % 4) as u8));
+            dibits.extend_from_slice(&sd);
+        }
+        let clean = dmr_audio(&dibits);
+        let mut h1 = Hp::new(450.0);
+        let mut h2 = Hp::new(220.0);
+        let coupled: Vec<i16> = clean
+            .iter()
+            .map(|&x| h2.step(h1.step(x as f32)) as i16)
+            .collect();
+        let count = |samples: &[i16]| {
+            let mut d = Decoder::dmr();
+            let mut n = 0;
+            for block in samples.chunks(192) {
+                d.push(block, |f| {
+                    if let Found::Dmr(dm) = f {
+                        assert_eq!(dm.data, DmrData::Voice);
+                        n += 1;
+                    }
+                });
+            }
+            n
+        };
+        assert_eq!(count(&clean), 6, "the synthetic superframe itself");
+        assert_eq!(count(&coupled), 0, "the board coupling closes the eye");
+        let mut eq = RxEq::new();
+        let mut fixed = coupled.clone();
+        eq.apply(&mut fixed);
+        assert_eq!(count(&fixed), 6, "the coupling equaliser restores the superframe");
     }
 }

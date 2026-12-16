@@ -2248,13 +2248,29 @@ impl App {
     }
 
     /// The digital decoder the active slot's mode wants (DMR or M17), unless decoders are paused (Low Power Mode,
-    /// PWR-24; HF mode, HF-6.1). APRS keeps the decoder slot first when it is decoding (DEC-18): the firmware's
-    /// decoder arbiter combines the two.
+    /// PWR-24; HF mode, HF-6.1). APRS gives the decoder slot up to the active slot's digital decoder: a digital
+    /// channel or VFO being received (voice or messages) wins over APRS's AFSK while it is active, so DMR and M17
+    /// work with APRS mode still on; on any other active slot APRS keeps the slot first ([`App::decoder_wanted`],
+    /// DEC-18).
     pub fn digi_decoder(&self) -> Option<ferrite_core::msg::DecoderKind> {
         if self.low_power() || crate::screens::hf::in_hf(self) {
             return None;
         }
         crate::slot::mode_decoder(self.slot(self.active).cfg().mode)
+    }
+
+    /// The one decoder slot's owner (DEC-18): the active slot's digital decoder (DMR or M17) while it wants one,
+    /// else APRS's AFSK while APRS is decoding, else Off.  The active digital slot takes precedence so a DMR or M17
+    /// channel receives voice and messages even with APRS mode on; APRS keeps the slot first on any other slot.
+    pub fn decoder_wanted(&self) -> ferrite_core::msg::DecoderKind {
+        use ferrite_core::msg::DecoderKind;
+        if let Some(k) = self.digi_decoder() {
+            k
+        } else if self.aprs_decoding() {
+            DecoderKind::Afsk
+        } else {
+            DecoderKind::Off
+        }
     }
 
     pub fn greyed(&self, item: Item) -> Option<&'static str> {

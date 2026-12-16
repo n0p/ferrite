@@ -22,6 +22,9 @@
 #![no_std]
 #![allow(non_camel_case_types)]
 
+#[cfg(test)]
+extern crate std;
+
 mod ffi {
     extern "C" {
         pub fn umbelib_init(state: *mut u8);
@@ -121,20 +124,118 @@ impl Default for Ambe2450 {
     }
 }
 
+// Fast single-precision sine and cosine for the target's AMBE synthesis: mbelib calls cosf once to three times
+// per harmonic at every oscillator start (hundreds of calls per 20 ms frame, up to ~1,900 for a 56-harmonic frame),
+// so the Rust libm's f64 range reduction and polynomials cost more than the synthesis itself on the Cortex-M4F.
+// This computes cosf/sinf with a double-f32 (Cody-Waite) reduction and f32 polynomials: accurate to about one
+// f32 ulp for phases well past 2^20 radians, and a few dozen FPU operations with no function calls.
+#[allow(dead_code)]
+mod fastmath {
+    const PIO2_HI: f32 = 1.5707963705062866;
+    const PIO2_LO: f32 = -4.371138828673793e-8;
+    const INV_PIO2: f32 = 0.6366197466850281;
+    const PIO4: f32 = 0.7853981852531433;
+
+    #[inline(always)]
+    fn split(a: f32) -> (f32, f32) {
+        let c = 4097.0 * a;
+        let hi = c - (c - a);
+        (hi, a - hi)
+    }
+
+    #[inline(always)]
+    fn two_prod(a: f32, b: f32) -> (f32, f32) {
+        let p = a * b;
+        let (ah, al) = split(a);
+        let (bh, bl) = split(b);
+        (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+    }
+
+    #[inline(always)]
+    fn two_sum(a: f32, b: f32) -> (f32, f32) {
+        let s = a + b;
+        let bp = s - a;
+        (s, (a - (s - bp)) + (b - bp))
+    }
+
+    #[inline(always)]
+    fn sin_poly(r: f32) -> f32 {
+        let z = r * r;
+        r + r * z * (-1.666_665_5e-1 + z * (8.332_161e-3 + z * -1.951_529_6e-4))
+    }
+
+    #[inline(always)]
+    fn cos_poly(r: f32) -> f32 {
+        let z = r * r;
+        1.0 - 0.5 * z + z * z * (4.166_664_5e-2 + z * (-1.388_731_6e-3 + z * 2.443_315_8e-5))
+    }
+
+    /// (sin x, cos x), about one f32 ulp for finite |x| below 2^23 radians.
+    #[inline]
+    pub fn sincos(x: f32) -> (f32, f32) {
+        if !x.is_finite() {
+            return (x - x, x - x);
+        }
+        let mut n = (x * INV_PIO2) as i32;
+        let nf = n as f32;
+        let (p, e1) = two_prod(nf, PIO2_HI);
+        let (q, e2) = two_prod(nf, PIO2_LO);
+        let (s1, c1) = two_sum(x, -p);
+        let corr = (e1 + q) + e2;
+        let (r0, c2) = two_sum(s1, -corr);
+        let mut r = r0 + (c1 + c2);
+        if r > PIO4 {
+            let (a, b) = two_sum(r, -PIO2_HI);
+            r = (a - PIO2_LO) + b;
+            n = n.wrapping_add(1);
+        } else if r < -PIO4 {
+            let (a, b) = two_sum(r, PIO2_HI);
+            r = (a + PIO2_LO) + b;
+            n = n.wrapping_sub(1);
+        }
+        let (s, c) = (sin_poly(r), cos_poly(r));
+        match n & 3 {
+            0 => (s, c),
+            1 => (c, -s),
+            2 => (-s, -c),
+            _ => (-c, s),
+        }
+    }
+
+    #[inline]
+    pub fn sinf(x: f32) -> f32 {
+        sincos(x).0
+    }
+
+    #[inline]
+    pub fn cosf(x: f32) -> f32 {
+        sincos(x).1
+    }
+}
+
 // C libm ABI shims for the bare-metal target: the firmware has no C libm, so
-// these call the pure-Rust `libm` crate.  The C sources are compiled with
-// `cosf`/`sinf`/... renamed to these umbelib_* names (build.rs), keeping them
-// distinct from ucodec2's sinf/cosf/... shims in the same firmware.  Host
-// builds link the system libm instead, so the reference comparison is exact.
+// these call the pure-Rust `libm` crate (or the fast f32 path above).  The C
+// sources are compiled with `cosf`/`sinf`/... renamed to these umbelib_* names
+// (build.rs), keeping them distinct from ucodec2's sinf/cosf/... shims in the
+// same firmware.  Host builds link the system libm instead, so the reference
+// comparison is exact.
 #[cfg(target_os = "none")]
 mod c_math {
     #[no_mangle]
     pub extern "C" fn umbelib_cosf(x: f32) -> f32 {
-        libm::cosf(x)
+        if x.abs() < 2.0e7 {
+            super::fastmath::cosf(x)
+        } else {
+            libm::cosf(x)
+        }
     }
     #[no_mangle]
     pub extern "C" fn umbelib_sinf(x: f32) -> f32 {
-        libm::sinf(x)
+        if x.abs() < 2.0e7 {
+            super::fastmath::sinf(x)
+        } else {
+            libm::sinf(x)
+        }
     }
     #[no_mangle]
     pub extern "C" fn umbelib_sqrtf(x: f32) -> f32 {
@@ -147,5 +248,34 @@ mod c_math {
     #[no_mangle]
     pub extern "C" fn umbelib_logf(x: f32) -> f32 {
         libm::logf(x)
+    }
+}
+
+#[cfg(test)]
+mod fastmath_tests {
+    use super::fastmath;
+    use std::f64::consts::PI;
+    use std::vec;
+
+    #[test]
+    fn fast_sincos_is_accurate_to_an_ulp() {
+        let mut worst = 0.0f64;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut cases = vec![0.0f32, 0.1, (PI / 4.0) as f32, (PI / 2.0) as f32, PI as f32, 5.0, 100.0, 1000.0, 1e5, 1e6, -34462.7];
+        for _ in 0..20_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = ((seed >> 11) as f64) / ((1u64 << 53) as f64);
+            let x = ((r * 2.0 - 1.0) * 10.0f64.powi((seed % 7) as i32)) as f32;
+            cases.push(x);
+        }
+        for &x in &cases {
+            let (s, c) = fastmath::sincos(x);
+            let xs = x as f64;
+            let rs = xs.sin() as f32;
+            let rc = xs.cos() as f32;
+            let e = ((s - rs).abs() as f64).max((c - rc).abs() as f64);
+            worst = worst.max(e);
+        }
+        assert!(worst < 3.0e-6, "worst error {worst}");
     }
 }

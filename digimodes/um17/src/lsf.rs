@@ -199,6 +199,9 @@ impl Lsf {
     /// and the convolutional code. `None` if the Viterbi decoder overflows or the CRC does not check.
     ///
     /// Stack: 736 soft bits (the received ones and their derandomized copy), 488 depunctured ones and 30 bytes.
+    /// Kept out of line (`#[inline(never)]`): inlined into `M17Layer::read`, their buffers sat in the DSP task's
+    /// frame on every block of audio (SAFE-8.3).
+    #[inline(never)]
     pub fn decode(soft: &[Soft; PAYLOAD_BITS]) -> Option<Self> {
         let mut received = *soft;
         randomizer::derandomize_soft(&mut received);

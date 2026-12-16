@@ -123,7 +123,8 @@ impl StreamFrame {
     /// decoder overflows. The frame number says how many frames were missed, so a receiver can carry on.
     ///
     /// Stack: 736 soft bits (the received ones and their derandomized copy), 368 gathered ones, 296 depunctured
-    /// ones and 18 bytes.
+    /// ones and 18 bytes. Kept out of line (`#[inline(never)]`), as `Lsf::decode`.
+    #[inline(never)]
     pub fn decode(soft: &[Soft; PAYLOAD_BITS]) -> Option<(Self, Lich)> {
         let mut received = *soft;
         randomizer::derandomize_soft(&mut received);

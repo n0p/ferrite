@@ -8,7 +8,8 @@
 //! FEC 72->49 per frame then synthesis) into the 8 kHz [`PCM`] ring; the DSP
 //! task upsamples it 6x (linear interpolation) to DAC1 and drives the audio
 //! route (PC12 low, PB8/PE4 amplifier, PE1 unmuted, PE9 speaker; restored at
-//! EOS or when the squelch closes).  The two codecs share one BSS arena
+//! EOS, after 1 s of silence with no new bursts — DMR has no EOS frame — or
+//! when the squelch closes).  The two codecs share one BSS arena
 //! ([`ARENA`], about 11 KB, Codec 2 3200's size; AMBE 2450's 3,496 B fit
 //! inside), initialised at boot and reinitialised on each switch of owner; the
 //! voice task is its only user after start-up, so its ~10 KB codec stack never
@@ -220,9 +221,13 @@ pub fn route_active() -> bool {
 }
 
 /// Put the RT-950 Pro's audio network on the voice receive route (`on`: DAC1
-/// into the network, PC12 low; PB8 + PE4 amp on; PE1 unmuted; PE9 speaker) or
-/// back on the BK4829s (PC12 high; the Radio task's next `speaker()` pass
-/// restores the amp for whatever the receiver hears).
+/// into the audio network, PC12 low; PB8 + PE4 amp on; PE1 unmuted; PE9
+/// speaker) or back on the BK4829s (PC12 low, its idle state — high would
+/// inject DAC1 into the BK4829s' microphone line; PE1 back to the accessory
+/// detect; the Radio task's next `speaker()` pass restores the amp for
+/// whatever the receiver hears).  Note DAC1 at PC12 low also reaches PA2 at
+/// about -13 dB (the board's audio network is shared): decoded speech stays
+/// below the DMR signal's eye and the PCM silence timeout ends a call.
 pub fn route_hw(on: bool) {
     ROUTE.store(on, Relaxed);
     if on {
@@ -232,8 +237,9 @@ pub fn route_hw(on: bool) {
         crate::board::ACC_ROUTE.write(false);
         crate::board::SPEAKER_BT.write(false);
     } else {
-        crate::hal::audio::MIC_INJECT.write(true);
-        crate::board::ACC_ROUTE.write(false);
+        crate::hal::audio::MIC_INJECT.write(false);
+        let acc = crate::chan::ACCESSORY.load(Relaxed) & ferrite_core::acc::ON != 0;
+        crate::board::ACC_ROUTE.write(acc);
         crate::board::SPEAKER_BT.write(false);
     }
 }
@@ -499,6 +505,9 @@ pub async fn task() {
                     continue; // stale RX frame while transmitting: the codec is encoding
                 }
                 handle(&f, &mut owner);
+                // One frame per turn: a queued DMR burst must not hold the thread executor (UI, link and the
+                // watchdog's feed) while the next one arrives.
+                embassy_futures::yield_now().await;
             }
             Either::Second(()) => {}
         }

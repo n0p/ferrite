@@ -66,8 +66,13 @@ link the system libm instead, so the reference comparison uses the same libm.
   (3 oscillators per side) keeps its oscillators in local scalars instead of
   indexed arrays and a runtime loop, for both transition branches and the
   both-unvoiced branch.  `uvquality = 1` and 4..64 use the generic loop.
-* **`mbe_spectralAmpEnhance`** computes `cos(w0*l)` with one rotor instead of
-  `2*L` `cosf()` calls.
+* **Fast single-precision sin/cos on the target.** `mbelib` starts up to nine oscillators per harmonic and calls
+  `cosf()` three times for each (about 280 calls per 20 ms frame typically, 1,877 for a 56-harmonic all-unvoiced
+  frame). On the Cortex-M4F the Rust `libm` `cosf` (f64 range reduction and polynomials in slow flash) dominated
+  the frame time, so the target's `umbelib_cosf`/`umbelib_sinf` shims use a double-f32 Cody-Waite reduction and f32
+  polynomials (accurate to about one f32 ulp up to 2^20 rad, falling back to `libm` above 2e7); host builds keep
+  system libm for exact reference equivalence.
+* **`mbe_spectralAmpEnhance`** computes `cos(w0*l)` with one rotor instead of `2*L` `cosf()` calls.
 * Decoder `logf`/`expf`/`sqrtf` are already single precision; `mbe_rand` has
   no file-scope state; `printf`s/dump functions, `sprintf` (version print) and
   the unused ECC/demodulate/frame functions are removed from the optimised

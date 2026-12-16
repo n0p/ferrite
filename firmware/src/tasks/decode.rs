@@ -10,7 +10,8 @@
 //!   event log, the inbox and, with popups on, a toast (DEC-4, DEC-7).
 //! - **DMR and M17:** the decoder slot follows the active slot's mode: a DMR or M17 channel or VFO asks the DSP
 //!   task for that 4FSK decoder ([`ferrite_app::App::digi_decoder`]), and its `DATA_RX` in turn puts the BK4829
-//!   on the data route (route 9, filters off, DATA_25K); APRS's AFSK keeps the slot first when it decodes.
+//!   on the data route (route 9, filters off, DATA_25K); APRS's AFSK keeps the slot first on any other active slot
+//!   (DEC-18), but the active slot's digital decoder wins over it so DMR/M17 voice works with APRS mode on.
 
 use super::dsp::PAGES;
 use crate::chan::{DSP, RADIO};
@@ -25,7 +26,7 @@ pub struct Decode {
     same: Option<bool>,
     pager: Option<u16>,
     dtmf: Option<bool>,
-    /// The decoder slot last asked for: APRS's AFSK first (DEC-18), else the active slot's DMR/M17 mode, else Off.
+    /// The decoder slot last asked for: the active slot's DMR/M17 decoder first, else APRS's AFSK, else Off.
     decoder: DecoderKind,
 }
 
@@ -34,15 +35,12 @@ impl Decode {
         Decode { same: None, pager: None, dtmf: None, decoder: DecoderKind::Off }
     }
 
-    /// The decoder slot wants: APRS keeps it first while decoding (APRS-22, DEC-18); otherwise the active slot's
-    /// mode (DMR or M17: a digital channel or VFO, decoded automatically); off otherwise (and in Low Power Mode or
-    /// HF mode, where [`App::digi_decoder`] is None).
+    /// The decoder slot wants: the active slot's digital decoder (DMR or M17: a digital channel or VFO, decoded
+    /// automatically) first, because a digital active slot must receive voice and messages even with APRS mode on;
+    /// otherwise APRS's AFSK while APRS is decoding (APRS-22, DEC-18); off otherwise (and in Low Power Mode or HF
+    /// mode, where [`App::digi_decoder`] is None).
     fn decoder_wanted(app: &App) -> DecoderKind {
-        if app.aprs_decoding() {
-            DecoderKind::Afsk
-        } else {
-            app.digi_decoder().unwrap_or(DecoderKind::Off)
-        }
+        app.decoder_wanted()
     }
 
     /// PWR-26.15: the once-a-second turn is due early when the decoder wants to change (a channel or mode switch).

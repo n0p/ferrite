@@ -99,6 +99,17 @@ SECTIONS
      * (the parameter decode, the bit unpacking, the oscillator init helpers and the FEC) runs in the slow
      * flash, where its wait states cost a fraction of the 60 ms a DMR burst carries. */
     *(.text.mbe_synthesizeSpeechf);
+    /* Fast f32 sin/cos and the per-harmonic oscillator initialisers of AMBE synthesis (umbelib, voice feature
+     * only): called up to ~1,900 times per 20 ms frame; in slow flash their wait states cost more than the
+     * synthesis. */
+    *(.text.*7umbelib8fastmath*);
+    *(.text.mbe_osc_init);
+    *(.text.mbe_unvoiced3_init*);
+    /* libm sqrtf (Rust libm, voice feature only): mbe_spectralAmpEnhance and the AMBE parameter decode call it
+     * tens of times per frame; its fast flash copy saves slow flash wait states on that hot path. */
+    *(.text.umbelib_sqrtf);
+    *(.text.*4libm4math4sqrt5sqrtf*);
+    *(.text.*4libm4math7generic4sqrt11goldschmidtf*);
     . = ALIGN(4);
     __efast_ui = .;
   } > FLASH
@@ -233,6 +244,12 @@ SECTIONS
     *(.text.log10f);
     *(.text.logf);
     *(.text.expf);
+    /* DMR burst layer (DMR-1, voice branch): slot/burst/message parsing runs in the DSP task once per received
+     * 30 ms slot (voice every 60 ms), not per sample.  Its link control and embedded LC decodes, and the short-data
+     * message assembly, are inlined into these; the slow flash wait states fit inside the 8 ms capture half. */
+    *(.text.*12ferrite_core8decoders*8DmrLayer4slot*);
+    *(.text.*12ferrite_core8decoders*8DmrLayer5burst*);
+    *(.text.*12ferrite_core8decoders*8DmrLayer7message*);
     /* Voice task's thread-mode glue (voice feature only): the microphone
      * encoding pump and RX decode wrapper, never in interrupt context (the
      * DSP task's mic_push/feed_gen stay fast). */
@@ -246,7 +263,8 @@ SECTIONS
     *(.text.*7ferrite5voice10handle_dmr*);
     /* AMBE 2450 decode and its wrapper (umbelib, voice feature only): the parameter decode and the bit
      * unpacking run in the voice task, thread mode, once per 20 ms frame; the synthesis loop stays fast
-     * above. The math shims (umbelib_cosf and company) stay fast too: the synthesis calls them. */
+     * above. The sin/cos/sqrt shims and their fast f32 code stay fast too (the synthesis calls them hundreds
+     * of times per frame, see fast_ui above); only the rarer expf/logf calls remain in slow flash. */
     *(.text.mbe_*);
     *(.text.umbelib_decode);
     *(.text.umbelib_init);

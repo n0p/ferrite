@@ -73,7 +73,8 @@ impl PacketFrame {
     /// Decode a payload from the demodulator's soft bits. `None` if the Viterbi decoder overflows.
     ///
     /// Stack: 736 soft bits (the received ones and their derandomized copy), 368 gathered ones, 420 depunctured
-    /// ones and 26 bytes.
+    /// ones and 26 bytes. Kept out of line (`#[inline(never)]`), as `Lsf::decode`.
+    #[inline(never)]
     pub fn decode(soft: &[Soft; PAYLOAD_BITS]) -> Option<Self> {
         let mut received = *soft;
         randomizer::derandomize_soft(&mut received);

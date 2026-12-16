@@ -126,6 +126,90 @@ pub fn to_dac(s: i16) -> u16 {
     ((s as i32 >> 4) + 2048).clamp(0, 4095) as u16
 }
 
+// ---- Receive coupling equaliser for the 4FSK decoders ------------------------------------------------
+//
+// The board's audio coupling between the BK4829's audio output and PA2 is two AC-coupling high-passes (R16, the bench
+// log in tools/bench-blade/rxdata.py: first order at about 450 Hz and 220 Hz; the second tuned to 300 Hz here from
+// on-air DMR captures).  DMR and M17 are four-level FSK with RRC shaping (α = 0.2 and 0.5) and their symbol levels
+// extend down near DC, so those coupling poles take out part of the eye: on air the demodulator never found a sync
+// word (the six-burst superframe the screen showed was the scheduled embedded bursts after one chance sync, not
+// decoded voice).  Moving each pole from a_hz to b_hz with the bilinear first-order section (s + a)/(s + b) restores
+// the low frequencies in level and phase; the decoders' own DC tracker and AGC take care of the rest.  Each section
+//
+//     y[n] = b0 x[n] + b1 x[n-1] - a1 y[n-1],
+//     k = 2 fs,  b0 = (k + a)/(k + b),  b1 = (a - k)/(k + b),  a1 = (b - k)/(k + b),
+//
+// with a = 2π a_hz and b = 2π b_hz (b = 15 Hz, as the bench equaliser's moved pole).  Coefficients below are for
+// fs = 24 kHz (RATE_HZ); the struct is a few f32 of state and runs on the DSP task's Cortex-M4F.
+
+/// A first-order coupling-compensation section: y = b0 x + b1 x1 - a1 y1 (all f32 samples in i16 units).
+#[derive(Clone, Copy)]
+struct EqSec {
+    b0: f32,
+    b1: f32,
+    a1: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl EqSec {
+    const fn new(b0: f32, b1: f32, a1: f32) -> Self {
+        EqSec { b0, b1, a1, x1: 0.0, y1: 0.0 }
+    }
+
+    #[inline]
+    fn step(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 - self.a1 * self.y1;
+        self.x1 = x;
+        self.y1 = y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+}
+
+/// The two-section receive coupling equaliser for DMR and M17 at 24 kHz (see the note above).
+pub struct RxEq {
+    first: EqSec,
+    second: EqSec,
+}
+
+impl RxEq {
+    /// Coefficients for the two board coupling poles (450 Hz, 300 Hz) moved to 15 Hz at 24 kHz.
+    pub const fn new() -> Self {
+        // fs = 24 000: k = 48 000; b = 2π·15 gives b0/b1/a1 per section (precomputed, f32).
+        RxEq {
+            first: EqSec::new(1.056_829_8, -0.939_250_9, -0.996_080_7),
+            second: EqSec::new(1.037_233_3, -0.958_847_4, -0.996_080_7),
+        }
+    }
+
+    /// Start again with empty filter history (a new capture or a change of decoder).
+    pub fn reset(&mut self) {
+        self.first.reset();
+        self.second.reset();
+    }
+
+    /// Equalise a block of 24 kHz decoder samples in place.
+    #[inline]
+    pub fn apply(&mut self, samples: &mut [i16]) {
+        for slot in samples {
+            let x = *slot as f32;
+            let y = self.second.step(self.first.step(x));
+            *slot = y as i16; // saturates at i16's ends, like an ADC/DAC rail
+        }
+    }
+}
+
+impl Default for RxEq {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The AFSK settings for transmission at [`DAC_HZ`]: `txdelay_ms` of flags first (KISS's TX delay, 300 ms by
 /// default: KISS rules in chapter 26), so the transmitter is up before the frame.
 pub fn afsk_tx(txdelay_ms: u16) -> uafsk::TxConfig {

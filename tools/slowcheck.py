@@ -36,6 +36,9 @@ SLOW_CALLS = {
     "Radio>::tx_take": "chip owner table: a key-up takes its chip, once per key-up (TX-49.2)",
     "Radio>::tx_release": "chip owner table: transmit lets go, once per unkey (TX-49.2)",
     "Radio>::digi": "digital voice and SMS rings drained once per received frame (a DMR voice burst is 60 ms apart, an M17 stream payload 40 ms)",
+    "DmrLayer>::slot": "DMR burst slot parse, once per received 30 ms slot (voice every 60 ms)",
+    "DmrLayer>::burst": "DMR voice/data burst parse, once per received 30 ms slot (voice every 60 ms)",
+    "DmrLayer>::message": "DMR short-message block assembly, once per received data block",
     "Radio>::digi_sms": "the SMS send request the UI task leaves, once a message",
     "ferrite_core::same::": "a SAME header parsed, once per finished burst (DEC-19)",
 }

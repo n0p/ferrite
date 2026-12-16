@@ -25,7 +25,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as M;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use ferrite_app::aprs_live::FRAME_MAX;
-use ferrite_core::audio::{afsk_tx_at, burst_bits, to_dac, uafsk, Decim, TxBits, BLOCK_DAC, BLOCK_IN, BLOCK_OUT, BURST_MAX};
+use ferrite_core::audio::{afsk_tx_at, burst_bits, to_dac, uafsk, Decim, RxEq, TxBits, BLOCK_DAC, BLOCK_IN, BLOCK_OUT, BURST_MAX};
 use ferrite_core::decoders::{Claim, Decoder, Found, Page};
 use ferrite_core::msg::{DecoderKind, DspCmd};
 
@@ -640,6 +640,8 @@ pub async fn task() {
     // The slot lives in this task's future, which is a static: one decoder's memory, whichever is running.
     let mut slot = Decoder::Off;
     let mut dec = Decim::new();
+    // The board-coupling equaliser for the 4FSK decoders (DMR and M17; see `ferrite_core::audio::RxEq`).
+    let mut rxeq = RxEq::new();
     let mut capturing = false;
     // What each side asks for, and what runs (DEC-18).
     let (mut aprs, mut running) = (DecoderKind::Off, DecoderKind::Off);
@@ -754,10 +756,12 @@ pub async fn task() {
                 if claim != slot.claim() {
                     slot.set(claim, DecoderKind::Off);
                     running = DecoderKind::Off;
+                    rxeq.reset();
                 }
                 if claim == Claim::None && kind != running {
                     running = kind;
                     slot.set(Claim::None, kind);
+                    rxeq.reset();
                 }
                 // M17-1, DMR-1: a 4FSK decoder has the slot, so the Radio task's receive tick opens the data route
                 // on the chip feeding ADC1 (`Radio::data_af`), and the next capture takes the wide decimator.
@@ -778,6 +782,7 @@ pub async fn task() {
                     clock::for_audio().await; // PWR-26.4: the speed first, never under a running capture
                     adc::init();
                     dec = decim(listen, running);
+                    rxeq.reset();
                     audio::capture_start();
                     if running == DecoderKind::Afsk {
                         CAPTURES.fetch_add(1, Relaxed);
@@ -804,6 +809,7 @@ pub async fn task() {
                 }
                 audio::capture_stop();
                 adc::init();
+                rxeq.reset();
                 audio::capture_start();
                 CAPTURE_RESTARTS.fetch_add(1, Relaxed);
             }
@@ -895,6 +901,10 @@ pub async fn task() {
                     // LINK-13.9: the decoders' samples as they are (no gain)
                     #[cfg(feature = "bench")]
                     Stream::Raw(r) => r.chunk(&out[..n]),
+                }
+                // The 4FSK decoders take the board-coupling-equalised samples (the PC streams stay as heard).
+                if running.data() {
+                    rxeq.apply(&mut out[..n]);
                 }
                 feed(&mut slot, &out[..n], lvl.0.max(lvl.1), &mut heard, &mut since_cap);
                 #[cfg(feature = "bench")]

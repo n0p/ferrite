@@ -71,6 +71,30 @@ fn digi_decoder_follows_the_active_slot() {
     assert_eq!(t.app.digi_decoder(), None, "HF mode pauses them (HF-6.1)");
 }
 
+/// DEC-18, revised: the active slot's digital decoder (DMR or M17) takes the one decoder slot over APRS's AFSK,
+/// so a DMR/M17 channel receives voice and messages with APRS mode still on; on any other active slot APRS keeps
+/// the slot first, and Low Power Mode pauses both.
+#[test]
+fn active_digital_slot_wins_over_aprs_decoder() {
+    let mut t = T::new();
+    t.app.set.aprs_mode = true;
+    assert!(t.app.aprs_decoding());
+    assert_eq!(t.app.decoder_wanted(), DecoderKind::Afsk, "APRS on a plain active slot");
+    t.app.slots[0].ch = Some(digi_channel(mhz(445), DMR));
+    t.app.slots[0].vfo_mode = false;
+    assert_eq!(t.app.decoder_wanted(), DecoderKind::Dmr, "the active DMR slot wins over APRS");
+    t.app.slots[0].ch = Some(digi_channel(mhz(445), M17));
+    assert_eq!(t.app.decoder_wanted(), DecoderKind::M17, "the active M17 slot too");
+    t.app.slots[0].vfo_mode = true;
+    t.app.slots[0].cfg.mode = 1; // NFM VFO
+    assert_eq!(t.app.decoder_wanted(), DecoderKind::Afsk, "APRS gets the slot back on an analog slot");
+    t.app.set_lpm_mode(1);
+    assert_eq!(t.app.decoder_wanted(), DecoderKind::Off, "Low Power Mode pauses the decoders");
+    t.app.set_lpm_mode(0);
+    t.app.set.aprs_mode = false;
+    assert_eq!(t.app.decoder_wanted(), DecoderKind::Off, "nothing wants the slot");
+}
+
 /// TX-20: PTT on a digital channel or VFO is refused with a clear toast (no digital voice), nothing keys, and the
 /// power chip says No TX; the Radio task's own check refuses voice too while a data key-up stays allowed.
 #[test]

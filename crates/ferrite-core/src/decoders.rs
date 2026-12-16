@@ -776,7 +776,11 @@ impl DmrLayer {
         self.conf[self.at as usize] = first.unsigned_abs() + second.unsigned_abs();
         self.at = self.at.wrapping_add(1) & ((RING - 1) as u8);
         self.dibits = self.dibits.saturating_add(1);
-        let hit = self.det.push(first > 0).or_else(|| self.det.push(second > 0));
+        let hit_first = self.det.push(first > 0);
+        let hit_second = self.det.push(second > 0);
+        // Both bits of every symbol go to the search: a hit on the first bit must not drop the second, or the
+        // detector's bit alignment would slip by one for every later sync.
+        let hit = hit_first.or(hit_second);
         #[cfg(any(feature = "voice", test))]
         let voice_due = self.want.is_none()
             && self.voice.is_some_and(|v| v.next_at == self.dibits.wrapping_sub(1));
