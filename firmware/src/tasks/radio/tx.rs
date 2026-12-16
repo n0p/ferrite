@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Voice key-ups (M17 and DMR, the private `voice` feature): carrier on and no modulation this long after the
+/// key-up, while the BK4829's take-off settles (see the voice block in [`Radio::transmit`]).
+#[cfg(feature = "voice")]
+const VOICE_LEAD_IN_MS: u32 = 500;
+
 /// The `tx` build's transmit side (manual chapter 15).
 #[cfg(feature = "tx")]
 impl Radio {
@@ -405,12 +410,21 @@ impl Radio {
         }
         #[cfg(feature = "voice")]
         if m17_voice || dmr_voice {
+            // The BK4829 take-off (measured on the air, B210, Dec 16, 2026): the first ~40 ms of a key-up swing
+            // +-30 kHz or more, and the 4FSK stays distorted for another 300 ms or so (the DMR header near the
+            // key-up lost half its bits; the `txtest 4fsk` preamble too). The generator starts a carrier-only
+            // lead-in later, so the call's header and the M17 preamble go out on a settled modulator.
+            Timer::after_millis(VOICE_LEAD_IN_MS as u64).await;
             // 4FSK peaks through DAC1: same limiter/AF bypass as a digital data key-up.
             // The data key-up already put the chip in its `data` AF set-up (pre-emphasis
             // on, cancelling the DAC1 injection network's low-pass); tx_data_extra adds
             // the AF bypass and turns the soft limiter off.
             if let Some(cn) = self.tx.chip.filter(|&cn| self.has(cn)) {
-                let r = radio_chip::tx_data_extra(&mut self.chip(cn));
+                // TERM-33.16's flat path: AF bypass and limiter off (as a data key-up) plus the
+                // equaliser's mic steps (REG_7D to 0x3F) and deviation (REG_40 0x50A), paired with
+                // the DSP's `txeq::Eq::Eq` FIR; the 2-tap inverse alone left the LC header on the floor.
+                let eq = ferrite_core::txeq::Eq::Eq;
+                let r = radio_chip::tx_test_extra(&mut self.chip(cn), true, eq.mic_steps(), Some(eq.deviation()));
                 self.tx.test_extra = Some((cn, r));
             }
             // The idle BK4829 microphone codec on its line (PB8 stays high as the

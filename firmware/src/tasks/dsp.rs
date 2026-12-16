@@ -1203,29 +1203,42 @@ async fn play_digi(mut g: ferrite_core::digitx::DigiGen) -> bool {
 /// The generator's ring is refilled from the voice task's queue before each DAC
 /// half; on abort (a cut) or once the EOT/terminator and two silent tail halves played,
 /// capture and playback stop.
-// Transmit equaliser: the DAC1 injection path is a ~168 Hz first-order low-pass
-// (TERM-33.15/16); inverse it with the two-tap y[n] = K (x[n] - p x[n-1]),
-// p = exp(-2*pi*168/48000), K = 8 (calibrated so the 2.4 kHz DMR preamble
-// goes out near its 1944 Hz deviation).  A 10-tap on-air refinement was tried
-// but cost too much time in the DSP half-fill and stretched the burst cadence.
+/// Transmit pre-equaliser for the voice transmitters (M17 and DMR): the identified DAC1 injection
+/// channel flattened in magnitude and phase (100 Hz-5 kHz, `txeq::Eq::Eq`, TERM-33.16). The
+/// two-tap inverse of the 168 Hz pole alone left the DMR LC header failing its FEC on air; this
+/// 95-tap FIR at 48 kHz in the DSP half fill is the same one the bench's `txtest ... eq` uses.
+#[cfg(all(feature = "tx", feature = "voice"))]
+static VOICE_TX_FIR: embassy_sync::blocking_mutex::Mutex<M, RefCell<ferrite_core::txeq::Fir>> =
+    embassy_sync::blocking_mutex::Mutex::new(RefCell::new(ferrite_core::txeq::Fir::new(ferrite_core::txeq::Eq::Eq)));
+
 #[cfg(all(feature = "tx", feature = "voice"))]
 #[inline(never)]
-fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::DigiGen, prev: &mut i16) -> bool {
+fn voice_tx_fir_reset() {
+    VOICE_TX_FIR.lock(|f| *f.borrow_mut() = ferrite_core::txeq::Fir::new(ferrite_core::txeq::Eq::Eq));
+}
+
+#[cfg(all(feature = "tx", feature = "voice"))]
+#[inline(never)]
+fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::DigiGen) -> bool {
     match g {
         ferrite_core::digitx::DigiGen::M17Voice(m) => crate::voice::feed_gen(m),
         ferrite_core::digitx::DigiGen::DmrVoice(d) => crate::voice::feed_dmr_gen(d),
         _ => {}
     }
     let mut more = true;
-    for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
-        let s = if more { g.next_sample() } else { None };
-        more &= s.is_some();
-        let x = s.unwrap_or(0);
-        let diff = x as i32 - (((*prev as i32) * 32055) >> 15);
-        *prev = x;
-        let y = (diff * 8).clamp(-32767, 32767) as i16;
-        d.store(to_dac(y), Relaxed);
-    }
+    VOICE_TX_FIR.lock(|f| {
+        let mut f = f.borrow_mut();
+        for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
+            let s = if more { g.next_sample() } else { None };
+            more &= s.is_some();
+            // The bypass + equaliser path runs about 3.2 dB hotter than the `data` TX set-up the
+            // generators' amplitudes were calibrated in (B210: +-2150 Hz for DMR's +-3 through the
+            // equaliser against the +-1944 target): 1944/2150 = 640/1024.
+            let x = ((s.unwrap_or(0) as i32 * 640) >> 10) as i16;
+            let y = f.run(x);
+            d.store(to_dac(y), Relaxed);
+        }
+    });
     more
 }
 
@@ -1251,7 +1264,6 @@ async fn play_voice_tx(g: &mut ferrite_core::digitx::DigiGen) {
     use embassy_futures::select::{select3, Either3};
     use embassy_time::{Duration, Instant, Timer};
     let mut mic = ferrite_core::voice::MicDecim::new();
-    let mut prev = 0i16;
     clock::for_audio().await; // PWR-26.4
     adc::init();
     audio::ADC_HALF.reset();
@@ -1292,13 +1304,14 @@ async fn play_voice_tx(g: &mut ferrite_core::digitx::DigiGen) {
             }
         }
         if let Some(h0) = start_half {
-            let mut more = voice_tx_fill(h0, g, &mut prev);
+            voice_tx_fir_reset();
+            let mut more = voice_tx_fill(h0, g);
             let mut tail = 2u8;
             while tail > 0 && !aborted {
                 match select3(audio::DAC_HALF.wait(), audio::ADC_HALF.wait(), VOICE_TX_ABORT.wait()).await {
                     Either3::First(h) => {
                         if more {
-                            more = voice_tx_fill(h as usize, g, &mut prev);
+                            more = voice_tx_fill(h as usize, g);
                         } else {
                             voice_silence_half(h as usize);
                             tail -= 1;

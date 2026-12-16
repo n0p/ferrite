@@ -28,6 +28,7 @@ ALLOWED = {
     ("tune.rs", "tune_chip"): "PWR-21's settle after waking a chip, a few ms (Settle::wake_ms)",
     ("tx.rs", "tail_elim"): "keyed: the tail tone at the unkey (the decoders don't receive while keyed)",
     ("tx.rs", "play_keyed"): "keyed: tones while transmitting (the decoders don't receive while keyed)",
+    ("tx.rs", "transmit"): "keyed: the voice key-ups' carrier lead-in while the BK4829 settles (decoders don't receive while keyed)",
 }
 
 WAIT = re.compile(r"Timer::(after_millis|after_micros|after_secs|after|at)\s*\(|\bdelay_(ms|us)\s*\(")

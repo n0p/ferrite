@@ -298,7 +298,7 @@ def main():
             store_path = sum(funcs[a]["frame"] for a in rt) + 16 + to_pause[0] - funcs[pause[0]]["frame"] + in_pause[0]
             # as the line above (the nested sum leaves out bands never nested), less the store's making: it runs once,
             # before the store exists, so never inside a store wait (a bench build builds it on a 29 KB frame)
-            ui = deepest(funcs, root["ui"], skip=("7ferrite5store4make",))
+            ui = deepest(funcs, root["ui"], skip=("7ferrite5store4make",), not_under=NOT_UNDER)
             show("store wait: main + store path", store_path, to_pause[1] + in_pause[1][1:])
             show("store wait + UI task, deepest", store_path + ui[0], ui[1])
             if store_path + ui[0] > top - end - STORE_MARGIN:
