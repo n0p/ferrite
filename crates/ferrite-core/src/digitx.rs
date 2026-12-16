@@ -38,8 +38,10 @@ pub const M17_PREAMBLE_SYMBOLS: usize = 192;
 pub const M17_EOT_SYMBOLS: usize = 192;
 /// One period of the EoT pattern, 0x555D as M17 symbols (+3,+3,+3,+3,+3,+3,-3,+3).
 pub static M17_EOT_PATTERN: [i8; 8] = [3, 3, 3, 3, 3, 3, -3, 3];
-/// DMR preamble symbols before the first slot (the receiver's timing loop; 192 symbols, 40 ms, as the RX tests).
-pub const DMR_PREAMBLE_SYMBOLS: usize = 192;
+/// DMR preamble symbols before the first slot: 576 alternating outer symbols, 120 ms. The 192 of 40 ms
+/// (as the RX tests used) left the u4fsk receiver's timing loop unlocked for the first header burst: the
+/// header (the call's Link Control) was lost on air and with it the colour code, source and talkgroup.
+pub const DMR_PREAMBLE_SYMBOLS: usize = 576;
 /// Dibits (symbols) in one DMR burst: 264 bits / 2.
 pub const DMR_BURST_SYMBOLS: usize = 132;
 /// Dibits (symbols) in one DMR outbound slot (CACH + burst): 288 bits / 2.
