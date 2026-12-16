@@ -163,7 +163,7 @@ impl View for M17 {
     }
 
     /// No transmission yet (M17-1): PTT here must not key the slot's voice path.
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, _store: &impl ChannelStore) {
         if down {
             app.show_toast(b"No TX yet", b"", false);
         }

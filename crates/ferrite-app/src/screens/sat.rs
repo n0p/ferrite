@@ -405,10 +405,10 @@ impl View for SatScr {
         }
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if !down || self.page() == LIST {
             if down {
-                super::nav::transmit(app); // KEY-7 from the list: home, as any screen
+                super::nav::transmit(app, store); // KEY-7 from the list: home, as any screen
             }
             return;
         }

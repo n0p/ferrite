@@ -399,6 +399,7 @@ dependencies = [
  "keypad",
  "si4732",
  "st7789",
+ "uambe",
  "ucodec2",
  "ufmt",
  "umbelib",

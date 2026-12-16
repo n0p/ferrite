@@ -110,9 +110,9 @@ impl View for Link {
         }
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if down && self.page != LinkPage::Progress {
-            super::nav::transmit(app);
+            super::nav::transmit(app, store);
         }
     }
 

@@ -121,10 +121,10 @@ impl View for Confirm {
         self.boot
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         // At power on PTT waits, as it does for the PIN (PIN-1).
         if down && !self.boot {
-            super::nav::transmit(app);
+            super::nav::transmit(app, store);
         }
     }
 

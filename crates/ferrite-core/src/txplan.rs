@@ -174,6 +174,10 @@ pub enum Refusal {
     /// The slot is in a digital receive mode (DMR or M17): no digital voice modulator (TX-20); a data key-up (the
     /// SMS screen's short message) still keys.
     DigitalRxOnly,
+    /// DMR voice needs a subscriber ID (the settings' DMR ID) for the source field.
+    NoDmrId,
+    /// DMR voice needs a destination: a quick target or a talkgroup/contact ID.
+    NoDmrDest,
 }
 
 /// TX-37: a pair is allowed only when RX and TX need the band relay in the same state.

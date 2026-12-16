@@ -129,7 +129,7 @@ impl Default for Ambe2450 {
 // so the Rust libm's f64 range reduction and polynomials cost more than the synthesis itself on the Cortex-M4F.
 // This computes cosf/sinf with a double-f32 (Cody-Waite) reduction and f32 polynomials: accurate to about one
 // f32 ulp for phases well past 2^20 radians, and a few dozen FPU operations with no function calls.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::excessive_precision)]
 mod fastmath {
     const PIO2_HI: f32 = 1.5707963705062866;
     const PIO2_LO: f32 = -4.371138828673793e-8;
@@ -172,6 +172,7 @@ mod fastmath {
 
     /// (sin x, cos x), about one f32 ulp for finite |x| below 2^23 radians.
     #[inline]
+    #[allow(clippy::eq_op)] // x - x is the non-finite NaN result without a branch on the quiet NaN payload
     pub fn sincos(x: f32) -> (f32, f32) {
         if !x.is_finite() {
             return (x - x, x - x);

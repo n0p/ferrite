@@ -591,6 +591,7 @@ impl DmrVoiceGen {
 
     /// The next DAC1 sample, or None once the terminator, its guard and the modulator tail are out. While the
     /// voice queue is empty the transmitter holds mid-scale (0), as [`M17VoiceGen`] does.
+    #[inline(never)] // in .slow_text (memory.x): not inlined into the fast DigiGen dispatcher
     pub fn next_sample(&mut self) -> Option<i16> {
         if let Some(s) = self.out.take() {
             return Some(s);
@@ -809,6 +810,8 @@ impl DigiCfg {
     pub const M17_SRC: u8 = 3;
     /// M17 destination address, 48 bits big endian.
     pub const M17_DST: u8 = 4;
+    /// DMR destination kind for voice: 0 group call (talkgroup), non-zero unit-to-unit (private contact or ID).
+    pub const DMR_UNIT: u8 = 5;
 
     /// A setting's field and its 48-bit value.
     pub const fn pack(what: u8, value: u64) -> DigiCfg {

@@ -354,12 +354,12 @@ pub trait View: Copy {
     /// PTT down or up. By default, down transmits from home (KEY-7: from any screen, going home first); in HF mode,
     /// on a screen over it (the recent list, the Status page), on HF mode's frequency without going home (HF-23.2:
     /// home first left HF mode and keyed slot B on PTT B, the Discord report).
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if down {
             if hf::in_hf(app) {
-                return hf::transmit(app);
+                return hf::transmit(app, store);
             }
-            nav::transmit(app);
+            nav::transmit(app, store);
         }
     }
 
@@ -426,8 +426,8 @@ impl Screen {
         each!(self, s => s.knob(app, d, store))
     }
 
-    pub(crate) fn ptt(self, app: &mut App, down: bool) {
-        each!(self, s => s.ptt(app, down))
+    pub(crate) fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
+        each!(self, s => s.ptt(app, down, store))
     }
 
     pub(crate) fn tick(self, app: &mut App, live: &LiveAll) {

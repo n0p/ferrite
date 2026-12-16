@@ -155,7 +155,7 @@ fn main() {
             "-mthumb",
             "-mfpu=fpv4-sp-d16",
             "-mfloat-abi=hard",
-            "-Os",
+            "-O2",
             "-ffunction-sections",
             "-fdata-sections",
             "-fno-common",

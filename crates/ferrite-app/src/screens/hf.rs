@@ -519,13 +519,13 @@ pub fn open(app: &mut App) -> Screen {
 
 /// PTT in HF mode (HF-23): transmit on the HF frequency on chip 1 without going home, or refuse on the
 /// SI4732's frequencies and modes (HF-24).
-pub fn transmit(app: &mut App) {
+pub fn transmit(app: &mut App, store: &impl ChannelStore) {
     if !app.set.hf.can_tx() {
         return transmit::refuse(app, HF_SLOT, Refusal::ReceiveOnlyHere);
     }
     match transmit::refusal(app, HF_SLOT) {
         Some(r) => transmit::refuse(app, HF_SLOT, r),
-        None => transmit::key(app, HF_SLOT),
+        None => transmit::key(app, HF_SLOT, store),
     }
 }
 
@@ -974,11 +974,11 @@ impl View for Hf {
         tune_to(app, (h.freq as i32 + d * s).max(BOTTOM as i32) as Freq10, None);
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if !down {
             return;
         }
-        transmit(app); // HF-23, HF-24
+        transmit(app, store); // HF-23, HF-24
     }
 
     fn tick(self, app: &mut App, live: &LiveAll) {

@@ -603,7 +603,7 @@ async fn voice_start(playing: &mut bool, tail: &mut u8) {
 #[cfg(feature = "voice")]
 #[inline(never)]
 fn voice_stop(playing: &mut bool) {
-    crate::voice::clear();
+    crate::voice::clear_rx();
     if *playing {
         audio::play_stop();
         *playing = false;
@@ -1197,21 +1197,34 @@ async fn play_digi(mut g: ferrite_core::digitx::DigiGen) -> bool {
     true
 }
 
-/// M17 voice TX: DAC1 streams the generator's preamble, LSF, stream frames
-/// and EoT while the DSP task also handles the ADC's 8 ms halves (the idle
+/// M17 or DMR voice TX: DAC1 streams the generator's preamble, LSF/LC header, stream frames/bursts
+/// and EoT/Terminator while the DSP task also handles the ADC's 8 ms halves (the idle
 /// BK4829's microphone codec on PA2 -> [`crate::voice::mic_push`] at 8 kHz).
 /// The generator's ring is refilled from the voice task's queue before each DAC
-/// half; on abort (a cut) or once the EOT and two silent tail halves played,
+/// half; on abort (a cut) or once the EOT/terminator and two silent tail halves played,
 /// capture and playback stop.
+// Transmit equaliser: the DAC1 injection path is a ~168 Hz first-order low-pass
+// (TERM-33.15/16); inverse it with the two-tap y[n] = K (x[n] - p x[n-1]),
+// p = exp(-2*pi*168/48000), K = 8 (calibrated so the 2.4 kHz DMR preamble
+// goes out near its 1944 Hz deviation).  A 10-tap on-air refinement was tried
+// but cost too much time in the DSP half-fill and stretched the burst cadence.
 #[cfg(all(feature = "tx", feature = "voice"))]
 #[inline(never)]
-fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::M17VoiceGen) -> bool {
-    crate::voice::feed_gen(g);
+fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::DigiGen, prev: &mut i16) -> bool {
+    match g {
+        ferrite_core::digitx::DigiGen::M17Voice(m) => crate::voice::feed_gen(m),
+        ferrite_core::digitx::DigiGen::DmrVoice(d) => crate::voice::feed_dmr_gen(d),
+        _ => {}
+    }
     let mut more = true;
     for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
         let s = if more { g.next_sample() } else { None };
         more &= s.is_some();
-        d.store(to_dac(s.unwrap_or(0)), Relaxed);
+        let x = s.unwrap_or(0);
+        let diff = x as i32 - (((*prev as i32) * 32055) >> 15);
+        *prev = x;
+        let y = (diff * 8).clamp(-32767, 32767) as i16;
+        d.store(to_dac(y), Relaxed);
     }
     more
 }
@@ -1234,32 +1247,67 @@ fn voice_tx_mic_half(dec: &mut ferrite_core::voice::MicDecim, half: usize) {
 }
 
 #[cfg(all(feature = "tx", feature = "voice"))]
-async fn play_voice_tx(mut g: ferrite_core::digitx::M17VoiceGen) {
+async fn play_voice_tx(g: &mut ferrite_core::digitx::DigiGen) {
     use embassy_futures::select::{select3, Either3};
+    use embassy_time::{Duration, Instant, Timer};
     let mut mic = ferrite_core::voice::MicDecim::new();
-    let mut more = voice_tx_fill(0, &mut g) && voice_tx_fill(1, &mut g);
+    let mut prev = 0i16;
     clock::for_audio().await; // PWR-26.4
+    adc::init();
     audio::ADC_HALF.reset();
     audio::DAC_HALF.reset();
-    audio::play_start();
-    adc::init();
     audio::capture_start();
-    let mut tail = 2u8;
+    // Lead-in: start DAC1 now with silence (PC12 high, mid-scale) while the
+    // microphone path fills the PCM ring/encoder queue and the switch/coupling
+    // transient decays (the carrier frequency was measured moving ~100 Hz over
+    // the first 100 ms after play_start; preamble and LC header must not go out
+    // during that: the header's FEC failed on air).  Both ADC and DAC halves are
+    // served so mic_push/voice task run; abort (cut, timeout) ends the lead-in.
+    voice_silence_half(0);
+    voice_silence_half(1);
+    audio::DAC_HALF.reset();
+    audio::play_start();
+    let lead_end = Instant::now() + Duration::from_millis(250);
+    let mut aborted = false;
     loop {
-        match select3(audio::DAC_HALF.wait(), audio::ADC_HALF.wait(), VOICE_TX_ABORT.wait()).await {
-            Either3::First(h) => {
-                if more {
-                    more = voice_tx_fill(h as usize, &mut g);
-                } else {
-                    voice_silence_half(h as usize);
-                    tail -= 1;
-                    if tail == 0 {
-                        break;
+        match select4(audio::DAC_HALF.wait(), audio::ADC_HALF.wait(), VOICE_TX_ABORT.wait(), Timer::at(lead_end)).await {
+            Either4::First(h) => voice_silence_half(h as usize),
+            Either4::Second(h) => voice_tx_mic_half(&mut mic, h as usize),
+            Either4::Third(()) => {
+                aborted = true;
+                break;
+            }
+            Either4::Fourth(()) => break,
+        }
+    }
+    if !aborted {
+        // Wait for the next free DAC half so the preamble starts there cleanly
+        // (the other half is still the lead-in silence).
+        let mut start_half = None;
+        while start_half.is_none() && !aborted {
+            match select3(audio::DAC_HALF.wait(), audio::ADC_HALF.wait(), VOICE_TX_ABORT.wait()).await {
+                Either3::First(h) => start_half = Some(h as usize),
+                Either3::Second(h) => voice_tx_mic_half(&mut mic, h as usize),
+                Either3::Third(()) => aborted = true,
+            }
+        }
+        if let Some(h0) = start_half {
+            let mut more = voice_tx_fill(h0, g, &mut prev);
+            let mut tail = 2u8;
+            while tail > 0 && !aborted {
+                match select3(audio::DAC_HALF.wait(), audio::ADC_HALF.wait(), VOICE_TX_ABORT.wait()).await {
+                    Either3::First(h) => {
+                        if more {
+                            more = voice_tx_fill(h as usize, g, &mut prev);
+                        } else {
+                            voice_silence_half(h as usize);
+                            tail -= 1;
+                        }
                     }
+                    Either3::Second(h) => voice_tx_mic_half(&mut mic, h as usize),
+                    Either3::Third(()) => aborted = true,
                 }
             }
-            Either3::Second(h) => voice_tx_mic_half(&mut mic, h as usize),
-            Either3::Third(()) => break,
         }
     }
     audio::capture_stop();
@@ -1267,18 +1315,21 @@ async fn play_voice_tx(mut g: ferrite_core::digitx::M17VoiceGen) {
 }
 
 /// The digital generator dispatcher for the DSP task (`voice` build): an M17
-/// voice stream needs PA2 capturing the idle BK4829's mic codec alongside
+/// or DMR voice stream needs PA2 capturing the idle BK4829's mic codec alongside
 /// DAC1; the data generators keep their own path.
 #[cfg(all(feature = "tx", feature = "voice"))]
 #[inline(never)]
-async fn play_digi_voice(gen: ferrite_core::digitx::DigiGen) -> bool {
-    match gen {
-        ferrite_core::digitx::DigiGen::M17Voice(g) => {
-            clock::for_audio().await; // PWR-26.4
-            play_voice_tx(g).await;
-            true
-        }
-        other => play_digi(other).await,
+async fn play_digi_voice(mut gen: ferrite_core::digitx::DigiGen) -> bool {
+    let voice = matches!(
+        &gen,
+        ferrite_core::digitx::DigiGen::M17Voice(_) | ferrite_core::digitx::DigiGen::DmrVoice(_)
+    );
+    if voice {
+        clock::for_audio().await; // PWR-26.4
+        play_voice_tx(&mut gen).await;
+        true
+    } else {
+        play_digi(gen).await
     }
 }
 

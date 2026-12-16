@@ -1435,7 +1435,7 @@ impl App {
             if !hf {
                 self.scan_ptt(s, store);
             }
-            self.screen.ptt(self, true);
+            self.screen.ptt(self, true, store);
         }
     }
 
@@ -1457,7 +1457,7 @@ impl App {
             // HOME-17: a PTT the quick menu took comes up: it never went down for the screen, so nor does it come up
             let bit = screens::qmenu::ptt_bit(k);
             if self.ptt_block & bit == 0 {
-                self.screen.ptt(self, false);
+                self.screen.ptt(self, false, store);
             }
             self.ptt_block &= !bit;
             self.ptt_released(); // TX-25: whatever the screen did, PTT up unkeys

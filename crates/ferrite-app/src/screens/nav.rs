@@ -645,7 +645,7 @@ fn cycle(app: &mut App, item: Item) {
 }
 
 /// PTT down where the screen has no PTT of its own: home, then transmit on the active slot (KEY-7, TX-20).
-pub fn transmit(app: &mut App) {
+pub fn transmit(app: &mut App, store: &impl ChannelStore) {
     // The slot the PTT keys was settled at key down (App::ptt_target, KEY-7).
-    super::transmit::ptt(app, app.ptt_slot);
+    super::transmit::ptt(app, app.ptt_slot, store);
 }

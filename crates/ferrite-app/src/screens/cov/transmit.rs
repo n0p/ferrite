@@ -7,7 +7,7 @@ use ferrite_core::freq::mhz;
 use ferrite_core::msg::TxLive;
 use ferrite_core::txplan::Refusal;
 
-const ALL: [Refusal; 20] = [
+const ALL: [Refusal; 22] = [
     Refusal::OutOfBand,
     Refusal::NotCalibrated,
     Refusal::RxOnlyChannel,
@@ -28,6 +28,8 @@ const ALL: [Refusal; 20] = [
     Refusal::Broadcast,
     Refusal::Cable,
     Refusal::DigitalRxOnly,
+    Refusal::NoDmrId,
+    Refusal::NoDmrDest,
 ];
 
 fn refused(t: &mut T, why: Refusal) {
@@ -170,7 +172,7 @@ fn hf_transmit_card() {
     t.app.set.hf.mode = crate::screens::hf::FM;
     t.app.set_region(Some(ferrite_core::txplan::Region::Us), true);
     t.open(Dest::HfMode);
-    crate::screens::hf::transmit(&mut t.app);
+    crate::screens::hf::transmit(&mut t.app, &t.s);
     t.draw();
     assert!(matches!(t.screen(), Screen::Transmit(Transmit { slot: HF_SLOT, .. })), "{:?}", t.screen());
     t.shows("HF mode");
@@ -300,7 +302,7 @@ fn keys_while_keyed_send_dtmf() {
 #[test]
 fn dial_sends_and_unkeys() {
     let mut t = T::ready();
-    assert!(tx::dial(&mut t.app, 0, b"123456789012345678"));
+    assert!(tx::dial(&mut t.app, 0, b"123456789012345678", &t.s));
     let cmds = t.cmds();
     let chunks: Vec<_> = cmds.iter().filter_map(|c| if let RadioCmd::DtmfSeq { chunk, keys } = c { Some((*chunk, *keys)) } else { None }).collect();
     assert_eq!(chunks, [(0, *b"12345"), (1, *b"67890"), (2, *b"12345"), (3, [b'6', 0, 0, 0, 0])], "16 keys at most");
@@ -315,7 +317,7 @@ fn dial_sends_and_unkeys() {
     // Refused: the refused screen.
     t.dev.battery_cutoff = true;
     t.draw();
-    assert!(!tx::dial(&mut t.app, 0, b"1"));
+    assert!(!tx::dial(&mut t.app, 0, b"1", &t.s));
     assert!(matches!(t.screen(), Screen::TxRefused(TxRefused { why: Refusal::Battery, .. })));
     t.dev.battery_cutoff = false;
     t.tap(Key::Exit);
@@ -323,7 +325,7 @@ fn dial_sends_and_unkeys() {
     t.app.set_region(Some(ferrite_core::txplan::Region::Us), true);
     t.tune(mhz(243));
     let a = t.app.active;
-    assert!(!tx::dial(&mut t.app, a, b"1"));
+    assert!(!tx::dial(&mut t.app, a, b"1", &t.s));
     assert_eq!(t.toast(), "No DTMF / emergency frequency");
     assert!(t.app.radio.keyed.is_none());
 }

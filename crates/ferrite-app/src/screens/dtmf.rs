@@ -51,13 +51,13 @@ impl DtmfPad {
 }
 
 /// Sends what the dialer holds on the active slot: the transmit checks first (DTMF-1).
-fn send(app: &mut App, d: &Dtmf) {
+fn send(app: &mut App, d: &Dtmf, store: &impl ChannelStore) {
     if d.len == 0 {
         return app.toast_t(b"DTMF", txt!("type digits first"));
     }
     let mut t = Buf::<16>::new();
     d.text(&mut t);
-    super::transmit::dial(app, app.active, t.as_bytes());
+    super::transmit::dial(app, app.active, t.as_bytes(), store);
 }
 
 /// Keeps the dialer's digits in memory `i`, or the first empty one.
@@ -140,7 +140,7 @@ impl View for DtmfPad {
                 (Key::Hash, Short) => {
                     s.digits.push(15);
                 }
-                (Key::Menu, Short) => return send(app, &s.digits),
+                (Key::Menu, Short) => return send(app, &s.digits, store),
                 (Key::Menu, Long) => return keep(app, s, store),
                 (Key::Exit, Short) if s.digits.len > 0 => s.digits.pop(),
                 (Key::Exit, Short) => return app.back(),

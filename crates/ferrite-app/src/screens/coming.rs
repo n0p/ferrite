@@ -65,11 +65,11 @@ impl View for Coming {
         }
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         match (self.dest, down) {
             (Dest::Transmit, false) => app.go_home(), // released: back home
             (Dest::Transmit, true) => {}
-            (_, true) => nav::transmit(app),
+            (_, true) => nav::transmit(app, store),
             _ => {}
         }
     }

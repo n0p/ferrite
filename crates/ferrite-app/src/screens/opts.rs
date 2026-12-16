@@ -514,12 +514,12 @@ impl View for Options {
     }
 
     /// The quick menu is a menu, not home: PTT on it never keys (the qmenu rule, chapter 28b).
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if !matches!(self.of, Of::M17Quick | Of::DmrQuick) && down {
             if super::hf::in_hf(app) {
-                return super::hf::transmit(app);
+                return super::hf::transmit(app, store);
             }
-            super::nav::transmit(app);
+            super::nav::transmit(app, store);
         }
     }
 }

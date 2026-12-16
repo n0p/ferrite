@@ -155,7 +155,7 @@ impl View for KeyTest {
         app.screen = Screen::KeyTest(s);
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, _store: &impl ChannelStore) {
         // Tested, not transmitted: the key test is where PTT's code is found.
         self.raw(app, Some(Key::PTT), None, down);
     }

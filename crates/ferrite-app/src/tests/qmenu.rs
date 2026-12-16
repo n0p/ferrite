@@ -415,12 +415,12 @@ fn transmit_refuses_while_the_box_is_up() {
     let mut t = ready();
     open(&mut t);
     t.cmds();
-    crate::screens::transmit::key(&mut t.app, 0);
-    crate::screens::transmit::ptt(&mut t.app, 1);
+    crate::screens::transmit::key(&mut t.app, 0, &store());
+    crate::screens::transmit::ptt(&mut t.app, 1, &store());
     assert!(!keyed(&t.cmds()));
     assert!(t.app.radio.keyed.is_none());
     t.tap(Key::Exit);
-    crate::screens::transmit::key(&mut t.app, 0);
+    crate::screens::transmit::key(&mut t.app, 0, &store());
     assert!(t.cmds().contains(&RadioCmd::Transmit { slot: 0, on: true }), "closed: keys");
 }
 

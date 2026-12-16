@@ -508,9 +508,9 @@ impl View for Info {
         }
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if down && !self.modal() {
-            super::nav::transmit(app);
+            super::nav::transmit(app, store);
         }
     }
 

@@ -55,13 +55,15 @@ use embassy_sync::signal::Signal;
 use ferrite_core::voice::{decode_dmr_burst, decode_payload, Pcm, DMR_BYTES, DMR_SAMPLES, PAYLOAD_SAMPLES};
 use ucodec2::Codec2_3200;
 
-/// The shared codec arena: Codec 2 3200's state (and so the larger of the two
-/// codecs' state sizes).  `Ambe2450::STATE_BYTES` (3,496 B) fits inside it.
+/// The shared codec arena: the largest codec state among the ones sharing it (Codec 2 3200, AMBE 2450,
+/// the AMBE+2 encoder's 7,128 B).  `Ambe2450::STATE_BYTES` (3,496 B) and `AmbeEnc::STATE_BYTES` find room.
 const ARENA_BYTES: usize = (Codec2_3200::STATE_BYTES + 7) & !7;
 const _: () = assert!(core::mem::size_of::<Codec2_3200>() <= ARENA_BYTES);
 const _: () = assert!(core::mem::size_of::<umbelib::Ambe2450>() <= ARENA_BYTES);
 const _: () = assert!(core::mem::align_of::<umbelib::Ambe2450>() <= 8);
 const _: () = assert!(core::mem::align_of::<Codec2_3200>() <= 8);
+const _: () = assert!(core::mem::size_of::<uambe::AmbeEnc>() <= ARENA_BYTES);
+const _: () = assert!(core::mem::align_of::<uambe::AmbeEnc>() <= 8);
 
 /// Codec state, about 11 KB of RAM: Codec 2 3200 for M17 and AMBE 2450 for DMR,
 /// one at a time.  Kept in BSS; initialised once at boot for M17 decode, then
@@ -80,9 +82,13 @@ enum Owner {
     /// Codec 2 3200 in decoder state (boot leaves it here).
     M17Decode,
     /// Codec 2 3200 in encoder state (M17 voice TX).
+    #[cfg(feature = "tx")]
     M17Encode,
     /// AMBE 2450 (DMR voice RX).
     Dmr,
+    /// AMBE+2 encoder (DMR voice TX).
+    #[cfg(feature = "tx")]
+    DmrEncode,
 }
 
 /// The arena as Codec 2 3200's state.
@@ -104,6 +110,17 @@ unsafe fn ambe_mut() -> &'static mut umbelib::Ambe2450 {
     // SAFETY: the arena is 8-byte aligned and at least
     // `size_of::<Ambe2450>()` bytes; the caller holds the single owner token.
     unsafe { &mut *(core::ptr::addr_of_mut!(ARENA) as *mut umbelib::Ambe2450) }
+}
+
+/// The arena as the AMBE+2 encoder's state (DMR voice TX).
+///
+/// SAFETY: as [`codec2_mut`], with `Owner::DmrEncode` holding the token.
+#[cfg(feature = "tx")]
+#[inline(always)]
+unsafe fn ambe_enc_mut() -> &'static mut uambe::AmbeEnc {
+    // SAFETY: the arena is 8-byte aligned and at least
+    // `size_of::<AmbeEnc>()` bytes; the caller holds the single owner token.
+    unsafe { &mut *(core::ptr::addr_of_mut!(ARENA) as *mut uambe::AmbeEnc) }
 }
 
 /// The 8 kHz PCM ring and route request (shared: voice task pushes/reads, DSP fills/pushes).
@@ -159,6 +176,7 @@ struct TxState {
     number: u16,
     active: bool,
     end_sent: bool,
+    dmr: bool,
 }
 
 #[cfg(feature = "tx")]
@@ -167,6 +185,7 @@ static TX_STATE: Mutex<M, RefCell<TxState>> = Mutex::new(RefCell::new(TxState {
     number: 0,
     active: false,
     end_sent: false,
+    dmr: false,
 }));
 
 #[cfg(feature = "tx")]
@@ -210,9 +229,16 @@ pub fn fill(out: &mut [i16]) -> usize {
     PCM.lock(|p| p.borrow_mut().fill(out))
 }
 
-/// Drop buffered audio and the route request now.
-pub fn clear() {
-    PCM.lock(|p| p.borrow_mut().stop());
+/// Stop receive playback's buffer without touching a microphone capture a
+/// transmit key-up has already started (the DSP task stops RX voice playback
+/// when it takes the transmit generator, after the Radio task's `tx_begin`).
+pub fn clear_rx() {
+    PCM.lock(|p| {
+        let mut p = p.borrow_mut();
+        if !p.mic_mode() {
+            p.stop();
+        }
+    });
 }
 
 /// Whether the hardware audio route is currently held for voice playback.
@@ -260,6 +286,32 @@ pub fn tx_begin(src: &[u8; 6], dst: &[u8; 6]) -> bool {
         s.number = 0;
         s.active = true;
         s.end_sent = false;
+        s.dmr = false;
+    });
+    TXQ.lock(|q| {
+        let mut q = q.borrow_mut();
+        q.head = 0;
+        q.len = 0;
+    });
+    PCM.lock(|p| p.borrow_mut().start_mic());
+    TX_WAKE.signal(());
+    true
+}
+
+/// Begin DMR voice TX: resets the frame numbering and queues and puts the
+/// PCM ring in microphone capture mode, as [`tx_begin`] does for M17.  The
+/// AMBE+2 encoder state is initialised on the first encode (owner switch).
+#[cfg(feature = "tx")]
+pub fn tx_begin_dmr() -> bool {
+    TX_END.store(false, Relaxed);
+    TX_ABORT.store(false, Relaxed);
+    TX_STATE.lock(|s| {
+        let mut s = s.borrow_mut();
+        s.lsf = [0; ferrite_core::voice::M17_LSF_BYTES];
+        s.number = 0;
+        s.active = true;
+        s.end_sent = false;
+        s.dmr = true;
     });
     TXQ.lock(|q| {
         let mut q = q.borrow_mut();
@@ -286,13 +338,15 @@ pub fn tx_abort() {
 }
 
 /// The DSP task's microphone samples at 8 kHz (64 per 8 ms ADC half) into the
-/// PCM ring; wakes the voice task when a full 40 ms frame (320 samples) is in.
+/// PCM ring; wakes the voice task when a full frame (320 samples for M17, 160
+/// for DMR's AMBE+2) is in.
 #[cfg(feature = "tx")]
 pub fn mic_push(samples: &[i16]) {
+    let need = if TX_STATE.lock(|s| s.borrow().dmr) { uambe::SAMPLES_PER_FRAME } else { PAYLOAD_SAMPLES };
     let ready = PCM.lock(|p| {
         let mut p = p.borrow_mut();
         p.push_mic(samples);
-        p.mic_len() >= PAYLOAD_SAMPLES
+        p.mic_len() >= need
     });
     if ready {
         TX_WAKE.signal(());
@@ -317,15 +371,44 @@ pub fn feed_gen(g: &mut ferrite_core::digitx::M17VoiceGen) {
     });
 }
 
+/// Feed the DSP DMR voice generator from the encoded 9-byte frames while its ring has space.
+#[cfg(feature = "tx")]
+pub fn feed_dmr_gen(g: &mut ferrite_core::digitx::DmrVoiceGen) {
+    TXQ.lock(|q| {
+        let mut q = q.borrow_mut();
+        while g.wants_frame() && q.len > 0 {
+            let at = q.head as usize;
+            let mut frame = [0u8; uambe::FRAME_BYTES];
+            frame.copy_from_slice(&q.frames[at][..uambe::FRAME_BYTES]);
+            let end = q.ends[at];
+            if !g.push_frame(&frame, end) {
+                break;
+            }
+            q.head = ((at + 1) % TXQ_LEN) as u8;
+            q.len -= 1;
+        }
+    });
+}
+
 #[cfg(feature = "tx")]
 fn txq_push(payload: &[u8; ferrite_core::voice::M17_PAYLOAD_BYTES], end: bool) -> bool {
+    txq_push_bytes(&payload[..], end)
+}
+
+#[cfg(feature = "tx")]
+fn txq_push_frame(frame: &[u8; uambe::FRAME_BYTES], end: bool) -> bool {
+    txq_push_bytes(&frame[..], end)
+}
+
+#[cfg(feature = "tx")]
+fn txq_push_bytes(bytes: &[u8], end: bool) -> bool {
     TXQ.lock(|q| {
         let mut q = q.borrow_mut();
         if q.len as usize >= TXQ_LEN {
             return false;
         }
         let at = (q.head as usize + q.len as usize) % TXQ_LEN;
-        q.frames[at] = *payload;
+        q.frames[at][..bytes.len()].copy_from_slice(bytes);
         q.ends[at] = end;
         q.len += 1;
         true
@@ -346,7 +429,9 @@ fn tx_state_number() -> u16 {
 fn tx_commit(end: bool) {
     TX_STATE.lock(|s| {
         let mut s = s.borrow_mut();
-        s.number = (s.number + 1) & 0x7FFF;
+        if !s.dmr {
+            s.number = (s.number + 1) & 0x7FFF;
+        }
         if end {
             s.end_sent = true;
             s.active = false;
@@ -382,9 +467,73 @@ fn tx_encode_one(owner: &mut Owner, end: bool) -> Option<[u8; ferrite_core::voic
     ferrite_core::voice::encode_voice_payload(&lsf, number, end, &voice)
 }
 
+/// Which input [`dmr_encode_one`] encodes: 160 captured microphone samples,
+/// or one frame of zeros to flush the encoder's one-frame look-ahead at PTT
+/// release.
+#[cfg(feature = "tx")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmrIn {
+    Mic,
+    Zero,
+}
+
+/// Encode one 20 ms DMR frame on the voice task's stack: pops 160 microphone
+/// samples (or zeros), runs `AmbeEnc::encode_with_scratch` with a local
+/// `AmbeScratch` (10,968 B on this frame, never in BSS) and returns the 9-byte
+/// AMBE+2 frame once the look-ahead yields one.  `Err(())` when fewer than 160
+/// samples were waiting for [`DmrIn::Mic`].  Out of line so the scratch and the
+/// encoder's buffers stay in their own frame, off the task future.
+#[cfg(feature = "tx")]
+#[inline(never)]
+fn dmr_encode_one(owner: &mut Owner, input: DmrIn) -> Result<Option<[u8; uambe::FRAME_BYTES]>, ()> {
+    let mut pcm = [0i16; uambe::SAMPLES_PER_FRAME];
+    if input != DmrIn::Zero {
+        let n = PCM.lock(|p| p.borrow_mut().pop_mic(&mut pcm));
+        if n < uambe::SAMPLES_PER_FRAME {
+            return Err(());
+        }
+    }
+    let mut scratch = uambe::AmbeScratch::zeroed();
+    // SAFETY: only the voice task uses the arena after boot's initialisation.
+    let enc = unsafe { ambe_enc_mut() };
+    if *owner != Owner::DmrEncode {
+        enc.init();
+        *owner = Owner::DmrEncode;
+    }
+    let mut out = [0u8; uambe::FRAME_BYTES];
+    Ok(enc.encode_with_scratch(&mut scratch, &pcm, &mut out).then_some(out))
+}
+
+/// Wait for queue space and push one 9-byte DMR frame; `end` commits the end
+/// of the stream (stop microphone capture and mark inactive).
+#[cfg(feature = "tx")]
+async fn wait_queue_space_dmr(frame: [u8; uambe::FRAME_BYTES], end: bool) {
+    loop {
+        if TX_ABORT.load(Relaxed) {
+            TX_STATE.lock(|s| {
+                let mut s = s.borrow_mut();
+                s.active = false;
+                s.end_sent = false;
+            });
+            PCM.lock(|p| p.borrow_mut().stop_mic());
+            return;
+        }
+        if txq_push_frame(&frame, end) {
+            tx_commit(end);
+            return;
+        }
+        embassy_time::Timer::after_millis(2).await;
+    }
+}
+
 /// The voice task's transmit pump (feature `tx`): encodes available 40 ms
 /// frames and pushes them to the generator's queue; on PTT release pads and
-/// sends the EOS frame.  Runs on the thread-mode task, never in an interrupt.
+/// sends the EOS frame.  For DMR, encodes 20 ms frames through `uambe`, yields
+/// to the thread executor after each frame (the AMBE+2 encode takes a good
+/// part of its 20 ms, and the other thread tasks must run), and at PTT release
+/// pushes one zero frame to flush the look-ahead (marked `end`, which makes the
+/// generator pad any partial burst and send the Terminator).  Runs on the
+/// thread-mode task, never in an interrupt.
 #[cfg(feature = "tx")]
 async fn tx_pump(owner: &mut Owner) {
     loop {
@@ -397,9 +546,43 @@ async fn tx_pump(owner: &mut Owner) {
             PCM.lock(|p| p.borrow_mut().stop_mic());
             return;
         }
-        let avail = PCM.lock(|p| p.borrow().mic_len());
+        let dmr = TX_STATE.lock(|s| s.borrow().dmr);
         let end = TX_END.load(Relaxed);
         let end_sent = TX_STATE.lock(|s| s.borrow().end_sent);
+        if dmr {
+            if end && !end_sent {
+                // Flush the encoder's one-frame look-ahead with a zero frame; the last queued
+                // frame carries `end`, so the generator pads any partial burst and sends the
+                // Terminator.  A PTT tapped before the look-ahead filled gets a valid silence
+                // frame from a second zero frame instead.
+                let frame = match dmr_encode_one(owner, DmrIn::Zero) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => match dmr_encode_one(owner, DmrIn::Zero) {
+                        Ok(Some(f)) => f,
+                        _ => [0u8; uambe::FRAME_BYTES],
+                    },
+                    Err(()) => [0u8; uambe::FRAME_BYTES],
+                };
+                wait_queue_space_dmr(frame, true).await;
+                return;
+            }
+            let avail = PCM.lock(|p| p.borrow().mic_len());
+            if avail >= uambe::SAMPLES_PER_FRAME {
+                match dmr_encode_one(owner, DmrIn::Mic) {
+                    Ok(Some(frame)) => wait_queue_space_dmr(frame, false).await,
+                    Ok(None) => {}
+                    Err(()) => return,
+                }
+                // One frame per wake; when the microphone ring still has a full
+                // frame, encode it at once.  The 20 ms frame clock is driven by
+                // mic_push/TX_WAKE; an unconditional yield here let the UI task
+                // take the 5 ms of slack and stretched the DMR burst cadence
+                // past 60 ms (measured: 65-70 ms, hotspot could not decode).
+                continue;
+            }
+            return;
+        }
+        let avail = PCM.lock(|p| p.borrow().mic_len());
         if avail >= PAYLOAD_SAMPLES {
             let Some(payload) = tx_encode_one(owner, false) else { return };
             wait_queue_space(payload, false, owner).await;

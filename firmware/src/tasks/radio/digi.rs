@@ -44,6 +44,8 @@ impl Radio {
                 self.digi_cc = (c.value() & 0x0F) as u8;
                 self.digi_ts = if (c.value() >> 4) & 0x0F == 2 { 2 } else { 1 };
             }
+            #[cfg(feature = "voice")]
+            DigiCfg::DMR_UNIT => self.digi_dmr_unit = c.value() != 0,
             DigiCfg::M17_SRC => self.digi_m17_src = ferrite_core::digitx::value_addr(c.value()),
             DigiCfg::M17_DST => self.digi_m17_dst = ferrite_core::digitx::value_addr(c.value()),
             _ => {}

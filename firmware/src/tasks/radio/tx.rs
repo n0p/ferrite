@@ -84,12 +84,13 @@ impl Radio {
         self.tuned[other as usize] = None;
     }
 
-    /// Voice branch: abort the M17 voice key-up (cut, timeout, safe state):
+    /// Voice branch: abort an M17 or DMR voice key-up (cut, timeout, safe state):
     /// stops the DSP generator at once and restores the idle chip.
     #[cfg(feature = "voice")]
-    fn m17_voice_abort(&mut self) {
-        if self.tx.m17_voice {
+    fn voice_abort(&mut self) {
+        if self.tx.m17_voice || self.tx.dmr_voice {
             self.tx.m17_voice = false;
+            self.tx.dmr_voice = false;
             crate::voice::tx_abort();
             crate::tasks::dsp::VOICE_TX_ABORT.signal(());
         }
@@ -103,6 +104,24 @@ impl Radio {
     fn m17_voice_gen(&self) -> Option<ferrite_core::digitx::DigiGen> {
         ferrite_core::digitx::M17VoiceGen::new(&self.digi_m17_src, &self.digi_m17_dst)
             .map(ferrite_core::digitx::DigiGen::M17Voice)
+    }
+
+    /// Voice branch: build the DMR voice generator from the settings the UI
+    /// sent (`DigiCfg`: ID, talkgroup/contact, CC/TS, unit flag), out of line
+    /// so its buffer stays off `transmit`'s frame.
+    #[cfg(feature = "voice")]
+    #[inline(never)]
+    fn dmr_voice_gen(&self) -> Option<ferrite_core::digitx::DigiGen> {
+        if self.digi_id == 0 || self.digi_tg == 0 {
+            return None;
+        }
+        Some(ferrite_core::digitx::DigiGen::DmrVoice(ferrite_core::digitx::DmrVoiceGen::new(
+            self.digi_id,
+            self.digi_tg,
+            !self.digi_dmr_unit,
+            self.digi_cc,
+            self.digi_ts,
+        )))
     }
 
     /// SND-12.7 (decision 430): the mic for this key-up from the PTT pressed (`ferrite_radio::ptt::mic_src`), the
@@ -174,7 +193,7 @@ impl Radio {
         let now = now_ms() as u32;
         let mut st = Steps::default();
         #[cfg(feature = "voice")]
-        self.m17_voice_abort();
+        self.voice_abort();
         self.test_audio_off();
         let cfg = self.tx_cfg();
         self.tx.seq.cut(&cfg, &mut self.path, now, &mut st);
@@ -192,12 +211,13 @@ impl Radio {
         }
         if !on {
             #[cfg(feature = "voice")]
-            if self.tx.m17_voice {
-                // M17 voice: ask the voice task for the EOS frame and wait until
-                // the DSP has played the stream's end and EoT marker.
+            if self.tx.m17_voice || self.tx.dmr_voice {
+                // Voice: ask the voice task for the final frame/terminator and wait until
+                // the DSP has played the stream's end (EOS/EoT for M17, Terminator for DMR).
                 crate::voice::tx_end();
                 let _ = crate::tasks::dsp::DIGI_DONE.wait().await;
                 self.tx.m17_voice = false;
+                self.tx.dmr_voice = false;
                 self.voice_mic_off();
             }
             self.test_audio_off(); // TERM-33: the test signal ends at the release, before the unkey's steps
@@ -247,10 +267,24 @@ impl Radio {
         let m17_voice = data.is_none() && home && self.slots[s].m17 && !testing;
         #[cfg(not(feature = "voice"))]
         let m17_voice = false;
-        let data_key = data.is_some() || testing || m17_voice;
+        // Voice branch: a DMR slot (digital, not M17) with the `voice` feature keys DMR voice as a data-like key-up.
+        #[cfg(feature = "voice")]
+        let dmr_voice = data.is_none() && home && self.slots[s].digital && !self.slots[s].m17 && !testing;
+        #[cfg(not(feature = "voice"))]
+        let dmr_voice = false;
+        let data_key = data.is_some() || testing || m17_voice || dmr_voice;
         #[cfg(feature = "voice")]
         if m17_voice && ferrite_core::voice::voice_lsf(&self.digi_m17_src, &self.digi_m17_dst).is_none() {
             return self.refuse(slot, Refusal::NoCallsign);
+        }
+        #[cfg(feature = "voice")]
+        if dmr_voice {
+            if self.digi_id == 0 {
+                return self.refuse(slot, Refusal::NoDmrId);
+            }
+            if self.digi_tg == 0 {
+                return self.refuse(slot, Refusal::NoDmrDest);
+            }
         }
         // TX audit F11: the UI's refusals made again here from the Radio task's own state. HF mode: AM on chip 1
         // is receive only; the SI4732's frequencies and modes (HF-24) and HF mode already left refuse.
@@ -348,7 +382,7 @@ impl Radio {
         (self.tx.slot, self.tx.dialled) = (slot, false);
         // TONE-21.3: a talk permit for a voice key-up with a PTT held (not VOX or a remote key-up, which hold none),
         // a sequence set and no bench test on DAC1; the sequencer gates the microphone for a person's voice only.
-        let permit = !testing && data.is_none() && !m17_voice && ptt_pressed() != 0 && ferrite_core::permit::any(&self.permit);
+        let permit = !testing && data.is_none() && !m17_voice && !dmr_voice && ptt_pressed() != 0 && ferrite_core::permit::any(&self.permit);
         let r = self.tx.seq.key_gated(&req, permit, &mut self.path, now, &mut st);
         if let Err(r) = r {
             self.unkeyed();
@@ -370,34 +404,51 @@ impl Radio {
             self.permit_key_up(n).await;
         }
         #[cfg(feature = "voice")]
-        if m17_voice {
+        if m17_voice || dmr_voice {
             // 4FSK peaks through DAC1: same limiter/AF bypass as a digital data key-up.
+            // The data key-up already put the chip in its `data` AF set-up (pre-emphasis
+            // on, cancelling the DAC1 injection network's low-pass); tx_data_extra adds
+            // the AF bypass and turns the soft limiter off.
             if let Some(cn) = self.tx.chip.filter(|&cn| self.has(cn)) {
                 let r = radio_chip::tx_data_extra(&mut self.chip(cn));
                 self.tx.test_extra = Some((cn, r));
             }
-            // The microphone must stay on its line for the idle BK4829's mic codec
-            // (the data key-up's Act::Stage set PB8 high, muting it).
-            super::pb8(false);
+            // The idle BK4829 microphone codec on its line (PB8 stays high as the
+            // data key-up left it; PB8 low coupled the mic audio net into the
+            // modulator and destroyed the 4FSK on air).
             self.voice_mic_on(n);
-            let src = self.digi_m17_src;
-            let dst = self.digi_m17_dst;
-            let mut failed = true;
-            if let Some(gen) = self.m17_voice_gen() {
-                if crate::voice::tx_begin(&src, &dst) {
-                    crate::tasks::dsp::VOICE_TX_ABORT.reset();
-                    crate::tasks::dsp::DIGI_DONE.reset();
-                    crate::tasks::dsp::DIGI_TX.signal(gen);
-                    self.tx.m17_voice = true;
-                    failed = false;
+            let started = if dmr_voice {
+                let mut ok = false;
+                if let Some(gen) = self.dmr_voice_gen() {
+                    if crate::voice::tx_begin_dmr() {
+                        crate::tasks::dsp::VOICE_TX_ABORT.reset();
+                        crate::tasks::dsp::DIGI_DONE.reset();
+                        crate::tasks::dsp::DIGI_TX.signal(gen);
+                        self.tx.dmr_voice = true;
+                        ok = true;
+                    }
                 }
-            }
-            if failed {
+                ok
+            } else {
+                let src = self.digi_m17_src;
+                let dst = self.digi_m17_dst;
+                let mut ok = false;
+                if let Some(gen) = self.m17_voice_gen() {
+                    if crate::voice::tx_begin(&src, &dst) {
+                        crate::tasks::dsp::VOICE_TX_ABORT.reset();
+                        crate::tasks::dsp::DIGI_DONE.reset();
+                        crate::tasks::dsp::DIGI_TX.signal(gen);
+                        self.tx.m17_voice = true;
+                        ok = true;
+                    }
+                }
+                ok
+            };
+            if !started {
                 crate::voice::tx_abort();
                 self.voice_mic_off();
-                log(b"m17 voice start failed ", slot as u32);
-                self.transmit_cut().await;
-                return;
+                log(b"voice start failed ", slot as u32);
+                return self.transmit_cut().await;
             }
         }
         // TERM-33: DAC1 plays the test from here to the release (PC12 high meanwhile, PB8 already on); `afsk-bk`
@@ -638,7 +689,7 @@ impl Radio {
         // TERM-33: a test's audio off and the `flat` or `data` registers back (an APRS burst's too), on the chip
         // that was keyed.
         #[cfg(feature = "voice")]
-        self.m17_voice_abort();
+        self.voice_abort();
         self.test_audio_off();
         #[cfg(feature = "tx")]
         if let Some((n, r)) = self.tx.test_extra.take().filter(|(n, _)| self.has(*n)) {

@@ -60,7 +60,7 @@ clock-240 = []
 # DSP task plays out of DAC1 (firmware/src/voice.rs).  Codec 2 3200 and AMBE
 # 2450 share one BSS arena (Codec 2's 11,176 B).  Not enabled by default or by
 # tx/tx-bench.
-voice = ["dep:ucodec2", "dep:umbelib", "ferrite-core/voice", "ferrite-app/voice", "ferrite-store/voice"]
+voice = ["dep:ucodec2", "dep:umbelib", "dep:uambe", "ferrite-core/voice", "ferrite-app/voice", "ferrite-store/voice"]
 
 [dependencies]
 ferrite-core.workspace = true
@@ -90,6 +90,10 @@ ucodec2 = { path = "../digimodes/ucodec2", optional = true }
 # the DMR RX path on the private voice branch (off without `voice`, firmware
 # only: not a dependency of the crates Console compiles).
 umbelib = { path = "../digimodes/umbelib", optional = true }
+# Fixed-point AMBE+2 encoder (va3bpf/dmr-vocoder, BSD-3 clause 4, private use
+# only): caller-owned state and scratch, for the DMR voice TX path on the
+# private voice branch (off without `voice`, firmware only).
+uambe = { path = "../digimodes/uambe", optional = true }
 
 [lints]
 workspace = true

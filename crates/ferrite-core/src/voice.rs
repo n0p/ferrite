@@ -541,7 +541,7 @@ mod tests {
         let burst = [500i16; DMR_SAMPLES];
         p.push(&burst);
         assert!(p.route());
-        let want = (DMR_SAMPLES as usize + SILENT_SAMPLES as usize) * UPSAMPLE as usize;
+        let want = (DMR_SAMPLES + SILENT_SAMPLES as usize) * UPSAMPLE as usize;
         let got = drain(&mut p, want + 4 * UPSAMPLE as usize, out);
         assert!(!p.route(), "silence released the route");
         assert!((got as i32 - want as i32).abs() <= 2 * UPSAMPLE, "held for about 1 s: {got} vs {want}");

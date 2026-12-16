@@ -121,10 +121,11 @@ pub(crate) fn channel_dmr(app: &App, store: &impl ChannelStore, num: u16) -> Dmr
     }
 }
 
-/// The DMR settings the active slot uses: its channel's table entry when it has one, else the radio's defaults;
-/// the quick-menu target overrides the talkgroup.
-pub(crate) fn active_dmr(app: &App, store: &impl ChannelStore) -> DmrChannel {
-    let num = active_channel(app);
+/// The DMR settings a slot works with: its channel's table entry when it has one, else the radio's defaults;
+/// the quick-menu target overrides the talkgroup.  `slot` is the active slot for [`active_dmr`].
+pub(crate) fn slot_dmr(app: &App, store: &impl ChannelStore, slot: u8) -> DmrChannel {
+    let sl = &app.slots[(slot as usize).min(ferrite_core::msg::SLOTS - 1)];
+    let num = sl.on_channel().then_some(sl.ch.map(|c| c.num)).flatten();
     let mut d = match num.and_then(|n| store.data().dmr_channel(n)) {
         Some(c) => DmrChannel { num: num.unwrap_or(c.num), ..c.clamped() },
         None => DmrChannel {
@@ -138,6 +139,12 @@ pub(crate) fn active_dmr(app: &App, store: &impl ChannelStore) -> DmrChannel {
         d.tg = app.set.dmr_tg & crate::dmr::DMR_TG_MAX;
     }
     d
+}
+
+/// The DMR settings the active slot uses: its channel's table entry when it has one, else the radio's defaults;
+/// the quick-menu target overrides the talkgroup.
+pub(crate) fn active_dmr(app: &App, store: &impl ChannelStore) -> DmrChannel {
+    slot_dmr(app, store, app.active)
 }
 
 fn active_def(app: &App, store: &impl ChannelStore) -> DmrDef {
@@ -324,7 +331,7 @@ impl View for Dmr {
     }
 
     /// No transmission yet (M17-1): PTT here must not key the slot's voice path.
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, _store: &impl ChannelStore) {
         if down {
             app.show_toast(b"No TX yet", b"", false);
         }

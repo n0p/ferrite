@@ -151,6 +151,25 @@ SECTIONS
     /* DMR AMBE FEC tables (udmr::ambe, voice feature only): the Golay syndrome table, 4 KB, and the
      * four 36-byte deinterleave schedules. */
     *(.rodata.*4udmr4ambe*);
+    /* AMBE+2 encoder tables (uambe, voice feature only): the D-STAR-only variants and the decoder's Golay
+     * error table (8 KB) can stay in slow flash. The AMBE+2 fixed-point tables the encoder reads every frame
+     * (Ambe*.Q12/Q14/Q15/Q16, Cos*, WinT, PRBA, HOC, about 19 KB) MUST stay in fast flash: with them in slow
+     * flash one frame took ~28 ms on the RT-950 (DMR bursts every 85 ms instead of 60 ms), even after the hot
+     * code moved to fast. DMR needs 50 frames/s (20 ms each) plus the 3-frame look-ahead. */
+    *(.rodata.uambe_Dstar*);
+    *(.rodata.uambe_AmbeGolayErr);
+    *(.rodata.RATE_DSTAR);
+    *(.rodata.DSTAR_*);
+    *(.rodata.pos.0);
+    *(.rodata.len.1);
+    *(.rodata.B_BITS);
+    *(.rodata.B_LEN);
+    *(.rodata.GOLAY_GEN);
+    *(.rodata.W);
+    *(.rodata.X);
+    *(.rodata.Y);
+    *(.rodata.Z);
+    *(.rodata.*4udmr2lc*);
     . = ALIGN(4);
     __eslow_rodata = .;
   } > FLASH
@@ -270,6 +289,54 @@ SECTIONS
     *(.text.umbelib_init);
     *(.text.umbelib_state_size);
     *(.text.*7umbelib?*);
+    /* AMBE+2 encoder's non-hot glue (uambe, voice feature only): init, the D-STAR variants and the bit
+     * unpacking used by the architecture-independent wrappers. The per-frame hot path of the AMBE+2
+     * encoder (ambe_enc_frame, quantize, spectrum, E_of, the fit/refine loops and ambe_decode_parms, ~11 KB)
+     * MUST stay in zero-wait flash: from slow flash one 20 ms frame took ~40 ms (measured on the RT-950:
+     * DMR voice bursts came out every 120 ms instead of 60 ms and the hotspot could not decode them). */
+    *(.text.uambe_init*);
+    *(.text.uambe_encode*);
+    *(.text.uambe_state_size*);
+    *(.text.uambe_work_size*);
+    *(.text.uambe_ambe_enc_init*);
+    *(.text.uambe_ambe_parms_init*);
+    *(.text.uambe_ambe_dstar*);
+    *(.text.golay23_decode);
+    *(.text.dstar_c1_parity);
+    *(.text.decode_fr);
+    *(.text.field);
+    *(.text.pn);
+    /* DMR link control (udmr::lc): key-up set-up and per-burst building, not per sample; slow flash is fine.
+     * The DMR voice modulator itself (DmrVoiceGen::next_sample) stays fast: the DSP task fills DAC halves from
+     * it while a DMR voice key-up is on air. */
+    *(.text.*4udmr2lc*);
+    /* Radio command, keying, tuning and receive-tick plumbing that runs once per command/tick/key-up,
+     * never per sample or inside a chip timing step: moved out of fast flash to make room for the AMBE+2
+     * encoder's hot path (the 212 KB fast budget is a hard limit). */
+    *(.text.*5Radio7cmd_now*);
+    *(.text.*5radio3cmd*5Radio3cmd0*);
+    *(.text.*5radio2hf*5Radio2hf0*);
+    *(.text.*5radio4tune*5Radio10tune_start*);
+    *(.text.*5radio2tx*5Radio8transmit0*);
+    *(.text.*5radio4tune*5Radio3run*);
+    *(.text.*5radio4tune*5Radio11tune_finish*);
+    *(.text.*5radio4tick*5Radio8rx_after*);
+    *(.text.*5radio4tick*5Radio8rx_heard*);
+    *(.text.*5Radio7publish*);
+    /* Voice task's DMR TX helpers: encoder step with its local scratch and the frame queue wait, run
+     * on the thread-mode voice task, never in interrupt context. */
+    *(.text.*7ferrite5voice12tx_begin_dmr*);
+    *(.text.*7ferrite5voice14dmr_encode_one*);
+    *(.text.*7ferrite5voice20wait_queue_space_dmr*);
+    /* Voice TX key-up/unkey helpers and the DSP voice-TX playback dispatcher: once per key-up/unkey
+     * and once per 8 ms half while a voice key-up is on DAC1, never per ADC sample. */
+    *(.text.*5radio2tx*5Radio13dmr_voice_gen*);
+    *(.text.*5radio2tx*5Radio13m17_voice_gen*);
+    *(.text.*5radio2tx*5Radio11voice_abort*);
+    *(.text.*5radio2tx*5Radio13voice_mic_off*);
+    *(.text.*5radio2tx*5Radio12voice_mic_on*);
+    *(.text.*7ferrite5tasks3dsp15play_digi_voice*);
+    *(.text.*7ferrite5tasks3dsp13voice_tx_fill*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
     . = ALIGN(4);

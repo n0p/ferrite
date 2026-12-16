@@ -90,7 +90,7 @@ fn key_refusal(app: &App, slot: u8) -> Option<Refusal> {
 }
 
 /// PTT down for a slot (KEY-7): home first, then refuse, prompt (emergency) or key.
-pub fn ptt(app: &mut App, slot: u8) {
+pub fn ptt(app: &mut App, slot: u8, store: &impl ChannelStore) {
     if app.qmenu.is_some() || app.remote_tx_refused() {
         return; // HOME-17 (safety): never while the quick menu is up (its PTTs never get here: the last check)
     }
@@ -113,13 +113,13 @@ pub fn ptt(app: &mut App, slot: u8) {
         app.screen = Screen::Emergency(Emergency { slot, aprs: !emergency });
         return;
     }
-    key(app, slot);
+    key(app, slot, store);
 }
 
 /// The dialer's Send (DTMF-1): the transmit checks, then the sequence to the Radio task, keyed like PTT; the
 /// Radio task waits the first digit delay, sends each digit (DTMF-3) and says so, and the Transmit screen unkeys.
 /// Not on an emergency frequency (its second-PTT prompt is for a person talking). True when it keyed.
-pub fn dial(app: &mut App, slot: u8, keys: &[u8]) -> bool {
+pub fn dial(app: &mut App, slot: u8, keys: &[u8], store: &impl ChannelStore) -> bool {
     if app.remote_tx_refused() {
         return false; // LINK-19: the dialer's Send from a remote key
     }
@@ -143,7 +143,7 @@ pub fn dial(app: &mut App, slot: u8, keys: &[u8]) -> bool {
         }
         app.out.push(RadioCmd::DtmfSeq { chunk, keys: k });
     }
-    key(app, slot);
+    key(app, slot, store);
     if app.radio.keyed != Some(slot) {
         return false;
     }
@@ -177,14 +177,41 @@ fn m17_voice_addrs(app: &App, slot: u8) -> Option<([u8; 6], [u8; 6])> {
     Some((src, dst))
 }
 
+/// Voice branch (`voice` feature): the parameters of a DMR voice key-up on
+/// `slot`: source ID, destination ID, group or unit call, colour code and
+/// timeslot.  The channel's DMR table entry supplies CC, TS and TG when it has
+/// one, else the radio's defaults; the quick target overrides the talkgroup
+/// and its kind picks a group (`TO_TG`, `TO_NONE`) or private call
+/// (`TO_CONTACT`, `TO_ID`), as the SMS screen resolves them.
+#[cfg(feature = "voice")]
+#[derive(Clone, Copy)]
+struct DmrVoiceCfg {
+    id: u32,
+    tg: u32,
+    cc: u8,
+    ts: u8,
+    group: bool,
+}
+
+#[cfg(feature = "voice")]
+fn dmr_voice_cfg(app: &App, slot: u8, store: &impl ChannelStore) -> Option<DmrVoiceCfg> {
+    if slot >= SLOTS as u8 || app.tuned_cfg(slot).mode != crate::slot::DMR {
+        return None;
+    }
+    let d = super::dmr::slot_dmr(app, store, slot);
+    let kind = app.set.dmr_to_kind;
+    let group = kind == super::dmr::TO_NONE || kind == super::dmr::TO_TG;
+    Some(DmrVoiceCfg { id: app.set.dmr_id & 0x00FF_FFFF, tg: d.tg & 0x00FF_FFFF, cc: d.cc & 0x0F, ts: d.ts.clamp(1, 2), group })
+}
+
 /// Key up (after the checks): the Transmit screen over where it was.
-pub fn key(app: &mut App, slot: u8) {
-    key_as(app, slot, false);
+pub fn key(app: &mut App, slot: u8, store: &impl ChannelStore) {
+    key_as(app, slot, false, store);
 }
 
 /// [`key`], saying whether a person's second PTT on the emergency prompt confirmed it (TX-3): the Radio task
 /// refuses an emergency frequency without it (TX-35, TX audit F11).
-fn key_as(app: &mut App, slot: u8, confirmed: bool) {
+fn key_as(app: &mut App, slot: u8, confirmed: bool, _store: &impl ChannelStore) {
     // HOME-17 (safety): nothing keys while the quick menu is up. Its PTTs never get this far and the side
     // connector's closes it first; this is the last check before the one key-up command.
     if app.qmenu.is_some() {
@@ -200,14 +227,39 @@ fn key_as(app: &mut App, slot: u8, confirmed: bool) {
     if let Some(r) = key_refusal(app, slot) {
         return refuse(app, slot, r);
     }
+    // Voice branch: a DMR voice key-up resolves its channel's DMR table entry and
+    // quick target before anything is sent; a missing ID or destination is
+    // refused with its own reason (TX-20).
+    #[cfg(feature = "voice")]
+    let dmr_cfg = dmr_voice_cfg(app, slot, _store);
+    #[cfg(feature = "voice")]
+    if let Some(c) = dmr_cfg {
+        if c.id == 0 {
+            return refuse(app, slot, Refusal::NoDmrId);
+        }
+        if c.tg == 0 {
+            return refuse(app, slot, Refusal::NoDmrDest);
+        }
+    }
     app.radio.keyed = Some(slot);
     app.radio.refusals_at_key = app.radio.refusals_seen; // TX-50: only a refusal after this one ends it
     app.reconcile_mode(); // MODE-1: a mode that doesn't run keyed stops before the key-up (BCR-16, SCOPE-12)
     app.radio.t0 = app.now;
-    // Voice branch: an M17 voice key-up carries its addresses in the same
-    // DigiCfg chunks the SMS screen sends, before the plan and the key-up.
+    // Voice branch: an M17 or DMR voice key-up carries its addresses/settings
+    // in the same DigiCfg chunks the SMS screen sends, before the plan and the key-up.
     #[cfg(feature = "voice")]
-    if let Some((src, dst)) = m17_voice_addrs(app, slot) {
+    if let Some(c) = dmr_cfg {
+        app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(ferrite_core::msg::DigiCfg::DMR_ID, c.id as u64)));
+        app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(ferrite_core::msg::DigiCfg::DMR_TG, c.tg as u64)));
+        app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(
+            ferrite_core::msg::DigiCfg::DMR_CC_TS,
+            (c.cc as u64) | ((c.ts as u64) << 4),
+        )));
+        app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(
+            ferrite_core::msg::DigiCfg::DMR_UNIT,
+            (!c.group) as u64,
+        )));
+    } else if let Some((src, dst)) = m17_voice_addrs(app, slot) {
         app.out.push(RadioCmd::DigiCfg(ferrite_core::msg::DigiCfg::pack(
             ferrite_core::msg::DigiCfg::M17_SRC,
             ferrite_core::digitx::addr_value(&src),
@@ -369,6 +421,8 @@ pub fn short(r: Refusal) -> &'static str {
         Refusal::Broadcast => "broadcast playing",
         Refusal::Cable => "cable connected",
         Refusal::DigitalRxOnly => "no digital voice",
+        Refusal::NoDmrId => "no DMR ID",
+        Refusal::NoDmrDest => "no DMR target",
     }
 }
 
@@ -385,6 +439,7 @@ pub(crate) fn fix(app: &App, r: Refusal) -> Option<(&'static str, &'static str, 
         Refusal::NoCallsign => Some(("MENU 0 8 6 1", "Callsign", Dest::Setup)),
         Refusal::RelayMismatch => Some(("MENU 5", "Offset", Dest::Value(Item::Offset))),
         Refusal::AmRxOnly | Refusal::WfmRxOnly | Refusal::DigitalRxOnly => Some(("MENU 3", "Mode", Dest::Value(Item::Mode))),
+        Refusal::NoDmrId | Refusal::NoDmrDest => Some(("MENU 0 3 9 2", "DMR options", Dest::DmrSetup)),
         Refusal::InProgress
         | Refusal::ReceiveOnlyHere
         | Refusal::Crossband
@@ -429,7 +484,8 @@ pub fn tx_block(app: &App, slot: u8) -> Option<Refusal> {
         return Some(Refusal::WfmRxOnly); // TX-20.6: says it's broadcast FM, not HF mode's "receive only here"
     }
     // TX-20: DMR and M17 are digital modes (the BK4829's data route and 4FSK decoder). With the private `voice`
-    // feature an M17 channel/VFO keys M17 voice; DMR stays receive-only (no AMBE encoder).
+    // feature an M17 channel/VFO keys M17 voice and a DMR one keys DMR voice when it has an ID and a destination;
+    // without it they stay receive-only.
     if slot < SLOTS as u8 && crate::slot::mode_digital(app.tuned_cfg(slot).mode) {
         #[cfg(feature = "voice")]
         {
@@ -437,8 +493,10 @@ pub fn tx_block(app: &App, slot: u8) -> Option<Refusal> {
                 if m17_voice_addrs(app, slot).is_none() {
                     return Some(Refusal::NoCallsign);
                 }
-            } else {
-                return Some(Refusal::DigitalRxOnly);
+            } else if app.set.dmr_id == 0 {
+                return Some(Refusal::NoDmrId);
+            } else if app.set.dmr_tg == 0 {
+                return Some(Refusal::NoDmrDest);
             }
         }
         #[cfg(not(feature = "voice"))]
@@ -507,7 +565,7 @@ impl View for Transmit {
         }
     }
 
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, _store: &impl ChannelStore) {
         if !down {
             app.back(); // home, or HF mode it was keyed from
         }
@@ -771,13 +829,13 @@ impl View for TxRefused {
     }
 
     /// PTT again tries again (home first).
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if down {
             if self.slot == HF_SLOT {
                 app.back();
-                return super::hf::transmit(app);
+                return super::hf::transmit(app, store);
             }
-            ptt(app, self.slot);
+            ptt(app, self.slot, store);
         }
     }
 
@@ -888,6 +946,8 @@ fn refused_text(app: &App, cx: &Cx<impl ChannelStore>, why: Refusal, f: Freq10) 
         Refusal::PttAtBoot => (txt!("PTT was held at power-on. Release every PTT, then press it again. (SAFE-14)"), None),
         Refusal::Hot => (txt!("The transmitter is cooling after a long time keyed."), Some(txt!("It transmits again in a few minutes. (TX-31)"))),
         Refusal::DigitalRxOnly => (txt!("DMR and M17 are digital receive modes: there is no digital voice transmit."), None),
+        Refusal::NoDmrId => (txt!("DMR voice needs your DMR ID (the subscriber ID)."), Some(txt!("Set it in DMR settings:"))),
+        Refusal::NoDmrDest => (txt!("DMR voice needs a destination: a talkgroup or a contact ID."), Some(txt!("Pick a target or set a talkgroup:"))),
     };
     let mut a = Buf::<96>::new();
     let t = crate::text::load(reason);
@@ -941,10 +1001,10 @@ impl View for Emergency {
 
     /// TX-3: the second PTT within 5 s transmits; the first one's release does nothing. VOX and remote PTT never
     /// confirm it (TX-35, LINK-20): neither is a person pressing PTT.
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if down && !app.vox_on && !app.virtual_ptt {
             app.screen = Screen::Home;
-            key_as(app, self.slot, true);
+            key_as(app, self.slot, true, store);
         }
     }
 

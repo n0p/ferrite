@@ -299,6 +299,10 @@ struct Radio {
     digi_tg: u32,
     digi_cc: u8,
     digi_ts: u8,
+    /// Voice branch: DMR destination kind for voice from [`RadioCmd::DigiCfg`]'s `DMR_UNIT` (false group,
+    /// true unit-to-unit).
+    #[cfg(feature = "voice")]
+    digi_dmr_unit: bool,
     digi_m17_src: [u8; 6],
     digi_m17_dst: [u8; 6],
     save: RxSleep,
@@ -624,6 +628,10 @@ struct Tx {
     /// generator on DAC1 and the idle BK4829 microphone codec capturing).
     #[cfg(feature = "voice")]
     m17_voice: bool,
+    /// Voice branch: this key-up is DMR voice (the same data-like key-up and
+    /// capture, with the DMR voice generator on DAC1).
+    #[cfg(feature = "voice")]
+    dmr_voice: bool,
     /// Voice branch: the idle BK4829 in microphone codec state and its REG_7D
     /// before, put back at unkey.
     #[cfg(feature = "voice")]
@@ -981,6 +989,8 @@ pub async fn task() {
         digi_tg: 1,
         digi_cc: 1,
         digi_ts: 1,
+        #[cfg(feature = "voice")]
+        digi_dmr_unit: false,
         digi_m17_src: [0; 6],
         digi_m17_dst: [0; 6],
         save: RxSleep::new(DEFAULT_SAVE, now_ms()),
@@ -1134,6 +1144,8 @@ pub async fn task() {
             suite: None,
             #[cfg(feature = "voice")]
             m17_voice: false,
+            #[cfg(feature = "voice")]
+            dmr_voice: false,
             #[cfg(feature = "voice")]
             mic_codec: None,
         },

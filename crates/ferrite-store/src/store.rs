@@ -999,7 +999,8 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
                 ok
             }
             Job::PicRow { addr, i } => {
-                let row = self.pic_rows.borrow()[i as usize % PIC_RING];
+                let at = i as usize & (PIC_RING - 1);
+                let row = self.pic_rows.borrow()[at];
                 self.f.program(addr, &row).is_ok()
             }
             Job::Ssb(w) => self.ssb_job(w).is_ok(),
@@ -3024,8 +3025,9 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
             return false;
         }
         let i = self.pic_next.get();
-        self.pic_rows.borrow_mut()[i as usize % PIC_RING].copy_from_slice(row);
-        self.pic_next.set((i + 1) % PIC_RING as u8);
+        let at = i as usize & (PIC_RING - 1);
+        self.pic_rows.borrow_mut()[at].copy_from_slice(row);
+        self.pic_next.set((i + 1) & (PIC_RING as u8 - 1));
         self.submit(Job::PicRow { addr, i })
     }
 

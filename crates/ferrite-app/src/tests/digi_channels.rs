@@ -4,7 +4,11 @@
 use super::*;
 use crate::chan::{channel, Channel};
 use crate::screens::chedit::ChEdit;
+#[cfg(feature = "voice")]
+use crate::data::Data;
 use crate::screens::transmit::{power_name, short, tx_block};
+#[cfg(feature = "voice")]
+use crate::screens::transmit::TxRefused;
 use crate::slot::{mode_narrow, DMR, M17};
 use ferrite_core::msg::DecoderKind;
 use ferrite_core::txplan::{Refusal, Region};
@@ -96,7 +100,8 @@ fn active_digital_slot_wins_over_aprs_decoder() {
 }
 
 /// TX-20: PTT on a digital channel or VFO is refused with a clear toast (no digital voice), nothing keys, and the
-/// power chip says No TX; the Radio task's own check refuses voice too while a data key-up stays allowed.
+/// power chip says No TX; the Radio task's own check refuses voice too while a data key-up stays allowed. With
+/// `voice`, M17 keys voice (test below) and DMR needs its ID and destination (its own refusals).
 #[test]
 fn ptt_on_digital_is_refused_with_a_toast() {
     let mut t = T::new();
@@ -104,8 +109,8 @@ fn ptt_on_digital_is_refused_with_a_toast() {
     t.app.set_region(Some(Region::Us), false);
     t.app.set.set_callsign(b"VA7FER");
     for mode in [DMR, M17] {
-        if cfg!(feature = "voice") && mode == M17 {
-            continue; // with the private `voice` feature M17 keys voice (test below)
+        if cfg!(feature = "voice") {
+            continue; // with the private `voice` feature M17 keys voice and DMR has its own refusals
         }
         t.app.slots[0].ch = Some(digi_channel(mhz(445), mode));
         t.app.slots[0].vfo_mode = false;
@@ -121,13 +126,61 @@ fn ptt_on_digital_is_refused_with_a_toast() {
         assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })), "never keyed");
     }
     // Auto transmissions are refused too (the same refusal's words).
+    if cfg!(feature = "voice") {
+        t.app.slots[0].ch = Some(digi_channel(mhz(445), DMR));
+        t.app.slots[0].vfo_mode = false;
+        t.cmds();
+    }
     assert!(!crate::screens::transmit::auto_tx(&mut t.app, 0, b"Beacon"));
-    assert_eq!(t.app.toast.expect("a toast").body.as_bytes(), b"no digital voice");
+    assert_eq!(
+        t.app.toast.expect("a toast").body.as_bytes(),
+        if cfg!(feature = "voice") { &b"no DMR ID"[..] } else { &b"no digital voice"[..] }
+    );
+
+    // Voice branch: a DMR channel or VFO with no DMR ID or no destination is refused with its own reason on the
+    // refused screen, nothing keys, and the power chip says No TX.
+    #[cfg(feature = "voice")]
+    {
+        t.app.slots[0].ch = Some(digi_channel(mhz(445), DMR));
+        t.app.slots[0].vfo_mode = false;
+        t.app.set.dmr_id = 0;
+        t.cmds();
+        assert_eq!(tx_block(&t.app, 0), Some(Refusal::NoDmrId));
+        assert_eq!(power_name(&t.app, 0), "No TX");
+        assert_eq!(short(Refusal::NoDmrId), "no DMR ID");
+        t.app.go_home();
+        t.press(Key::PTT, 100);
+        assert!(
+            matches!(t.app.screen(), Screen::TxRefused(TxRefused { why: Refusal::NoDmrId, slot: 0 })),
+            "{:?}",
+            t.app.screen()
+        );
+        assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })), "never keyed");
+        let mut t2 = T::new();
+        t2.app.radio.tx_built = true;
+        t2.app.set_region(Some(Region::Us), false);
+        t2.app.slots[0].ch = Some(digi_channel(mhz(445), DMR));
+        t2.app.slots[0].vfo_mode = false;
+        t2.app.set.dmr_id = 1_234_567;
+        t2.app.set.dmr_tg = 0;
+        t2.cmds();
+        assert_eq!(tx_block(&t2.app, 0), Some(Refusal::NoDmrDest));
+        assert_eq!(power_name(&t2.app, 0), "No TX");
+        assert_eq!(short(Refusal::NoDmrDest), "no DMR target");
+        t2.app.go_home();
+        t2.press(Key::PTT, 100);
+        assert!(
+            matches!(t2.app.screen(), Screen::TxRefused(TxRefused { why: Refusal::NoDmrDest, slot: 0 })),
+            "{:?}",
+            t2.app.screen()
+        );
+        assert!(!t2.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })), "never keyed");
+    }
 }
 
 /// Voice branch: an M17 channel (or VFO) with `voice` keys a voice PTT: the
 /// UI sends the source/destination addresses (DigiCfg), the TX plan and the
-/// key-up, then on PTT release the unkey; DMR still refuses.
+/// key-up, then on PTT release the unkey; DMR needs its own ID and destination.
 #[cfg(feature = "voice")]
 #[test]
 fn m17_voice_ptt_keys_and_unkeys() {
@@ -168,12 +221,101 @@ fn m17_voice_ptt_keys_and_unkeys() {
     let cmds = t.cmds();
     assert!(cmds.contains(&RadioCmd::Transmit { slot: 0, on: false }), "the release is sent");
 
-    // DMR on the same slot still refuses voice PTT.
+    // DMR on the same slot with no ID yet: its own refusal, nothing keyed.
     t.app.slots[0].cfg.mode = DMR;
     t.cmds();
-    assert_eq!(tx_block(&t.app, 0), Some(Refusal::DigitalRxOnly));
+    assert_eq!(tx_block(&t.app, 0), Some(Refusal::NoDmrId));
     // An M17 channel (not just the VFO) keys voice too.
     t.app.slots[0].ch = Some(digi_channel(mhz(445), M17));
     t.app.slots[0].vfo_mode = false;
     assert_eq!(tx_block(&t.app, 0), None);
+}
+
+/// Voice branch: a DMR channel's table entry supplies CC, TS and TG to the voice key-up's DigiCfg (as the SMS
+/// screen does), the quick target overrides the talkgroup and its kind picks group or unit-to-unit, and a VFO
+/// sends the radio's defaults; `DMR_UNIT` marks a private call. Power reads LOW while DMR voice may key.
+#[cfg(feature = "voice")]
+#[test]
+fn dmr_voice_ptt_sends_cfg_from_table_and_quick_target() {
+    use crate::data::Op;
+    use crate::sample::Sample;
+    let mut t = T::new();
+    t.app.radio.tx_built = true;
+    t.app.set_region(Some(Region::Us), false);
+    t.app.set.dmr_id = 2_145_014;
+    t.app.set.dmr_cc = 3;
+    t.app.set.dmr_ts = 1;
+    t.app.set.dmr_tg = 999;
+    let s = Sample::new();
+    // Active slot A on sample channel 0 with a DMR table entry; make its config DMR (the sample channel is NFM).
+    assert!(s.request(Op::DmrChannel(crate::dmr::DmrChannel { num: 0, cc: 7, ts: 2, tg: 4242 })));
+    t.app.set_channel(0, 0, 0, &s);
+    {
+        let ch = t.app.slots[0].ch.as_mut().expect("channel 0");
+        ch.cfg.mode = DMR;
+        ch.cfg.narrow = false;
+    }
+    assert_eq!(t.app.slot(0).ch.map(|c| c.num), Some(0));
+    t.app.slots[0].vfo_mode = false;
+    t.cmds();
+    assert_eq!(tx_block(&t.app, 0), None, "DMR voice may key");
+    assert_eq!(power_name(&t.app, 0), "LOW");
+
+    let cfg = |cmds: &[RadioCmd], what: u8| -> Option<u64> {
+        cmds.iter().find_map(|c| match c {
+            RadioCmd::DigiCfg(x) if x.what == what => Some(x.value()),
+            _ => None,
+        })
+    };
+    // Group call (no quick target): the channel table's CC 7, TS 2 and TG 4242, unit flag 0.
+    t.app.key_down(Key::PTT, t.t, &s);
+    let cmds = t.cmds();
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_ID), Some(2_145_014));
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_TG), Some(4242), "channel table TG");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_CC_TS), Some(7 | (2 << 4)), "channel table CC/TS");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_UNIT), Some(0), "group call");
+    assert!(cmds.iter().any(|c| matches!(c, RadioCmd::TxPlan { .. })));
+    assert!(cmds.contains(&RadioCmd::Transmit { slot: 0, on: true }));
+    assert_eq!(t.app.radio.keyed, Some(0));
+    t.t += 200;
+    t.app.key_up(Key::PTT, t.t, &s);
+    assert!(t.cmds().contains(&RadioCmd::Transmit { slot: 0, on: false }), "unkey sent");
+
+    // A quick contact target: private call, its ID in DMR_TG, table CC/TS kept, unit flag 1.
+    t.app.set.dmr_to_kind = crate::screens::dmr::TO_CONTACT;
+    t.app.set.dmr_tg = 2_145_015;
+    t.app.key_down(Key::PTT, t.t, &s);
+    let cmds = t.cmds();
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_TG), Some(2_145_015), "quick target ID");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_CC_TS), Some(7 | (2 << 4)), "channel table CC/TS");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_UNIT), Some(1), "unit-to-unit");
+    t.t += 200;
+    t.app.key_up(Key::PTT, t.t, &s);
+    t.cmds();
+
+    // A quick talkgroup target: group call, its ID in DMR_TG.
+    t.app.set.dmr_to_kind = crate::screens::dmr::TO_TG;
+    t.app.set.dmr_tg = 91;
+    t.app.key_down(Key::PTT, t.t, &s);
+    let cmds = t.cmds();
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_TG), Some(91), "quick talkgroup");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_UNIT), Some(0), "group call");
+    t.t += 200;
+    t.app.key_up(Key::PTT, t.t, &s);
+    t.cmds();
+
+    // A DMR VFO (no channel table): the radio's settings defaults go out; group with TO_NONE.
+    t.app.set.dmr_to_kind = crate::screens::dmr::TO_NONE;
+    t.app.set.dmr_to_idx = 0xFF;
+    t.app.set.dmr_tg = 999;
+    t.app.slots[0].ch = None;
+    t.app.slots[0].vfo_mode = true;
+    t.app.slots[0].cfg.mode = DMR;
+    t.app.key_down(Key::PTT, t.t, &s);
+    let cmds = t.cmds();
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_TG), Some(999), "settings TG");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_CC_TS), Some(3 | (1 << 4)), "settings CC/TS");
+    assert_eq!(cfg(&cmds, ferrite_core::msg::DigiCfg::DMR_UNIT), Some(0), "group call");
+    t.t += 200;
+    t.app.key_up(Key::PTT, t.t, &s);
 }

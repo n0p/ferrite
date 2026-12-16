@@ -285,14 +285,14 @@ impl View for Scope {
     }
 
     /// SCOPE-12: PTT transmits only while listening, on the frequency being listened to.
-    fn ptt(self, app: &mut App, down: bool) {
+    fn ptt(self, app: &mut App, down: bool, store: &impl ChannelStore) {
         if !down {
             return;
         }
         if self.listen != 0 {
             tune(app, self.freq(app));
             app.send_slot(app.active); // the transmit's way home stops the scope (MODE-1)
-            super::nav::transmit(app);
+            super::nav::transmit(app, store);
         } else {
             app.toast_t(b"Listen first", txt!("SIDE1 at the marker"));
         }

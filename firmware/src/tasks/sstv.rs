@@ -65,7 +65,7 @@ impl Sstv {
         }
         while let Ok(ev) = SSTV_EV.try_receive() {
             let row = match ev {
-                ferrite_core::sstv::Event::Line(_, i) => SSTV_ROWS.lock(|r| r.borrow()[i as usize % SSTV_RING]),
+                ferrite_core::sstv::Event::Line(_, i) => SSTV_ROWS.lock(|r| r.borrow()[i as usize & (SSTV_RING - 1)]),
                 _ => [0; ferrite_core::sstv::WIDTH],
             };
             app.sstv_event(ev, &row, store);
