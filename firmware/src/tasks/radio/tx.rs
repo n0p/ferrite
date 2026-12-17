@@ -420,11 +420,12 @@ impl Radio {
             // on, cancelling the DAC1 injection network's low-pass); tx_data_extra adds
             // the AF bypass and turns the soft limiter off.
             if let Some(cn) = self.tx.chip.filter(|&cn| self.has(cn)) {
-                // TERM-33.16's flat path: AF bypass and limiter off (as a data key-up) plus the
-                // equaliser's mic steps (REG_7D to 0x3F) and deviation (REG_40 0x50A), paired with
-                // the DSP's `txeq::Eq::Eq` FIR; the 2-tap inverse alone left the LC header on the floor.
+                // The DMR 4FSK voice set-up that gets the eye open (B210): AF bypass and limiter off (as a data
+                // key-up), the BK4819 app-note DMR bypass (REG_7E<5:3> = 000, REG_4B<5> = 1, in tx_test_extra),
+                // mic gain 0x3F and REG_40 deviation 0x07F9 instead of the equaliser's 0x50A; paired with the
+                // DSP's 2-tap inverse (scale 160/1024) this took the LC header from FEC failures to `err=1`.
                 let eq = ferrite_core::txeq::Eq::Eq;
-                let r = radio_chip::tx_test_extra(&mut self.chip(cn), true, eq.mic_steps(), Some(eq.deviation()));
+                let r = radio_chip::tx_test_extra(&mut self.chip(cn), true, eq.mic_steps(), Some(0x07F9));
                 self.tx.test_extra = Some((cn, r));
             }
             // The idle BK4829 microphone codec on its line (PB8 stays high as the

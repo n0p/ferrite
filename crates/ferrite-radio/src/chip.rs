@@ -772,6 +772,8 @@ pub struct ExtraRegs {
     pub r2f: u16,
     pub r40: u16,
     pub r7d: u16,
+    pub r7e: u16,
+    pub r4b: u16,
 }
 
 /// TERM-33.15 and TERM-33.16, after [`tx_test_filters`] (the key-up's REG_47 0x6142 from [`tx_setup`], its REG_40
@@ -781,10 +783,19 @@ pub struct ExtraRegs {
 /// four bits kept). Returns what was there.
 #[cfg(feature = "tx")]
 pub fn tx_test_extra<B: Bus>(bk: &mut Bk4829<B>, bypass: bool, mic_steps: u8, deviation: Option<u16>) -> ExtraRegs {
-    let was = ExtraRegs { r47: bk.read(bk4829::reg::AF_OUT), r2f: bk.read(0x2F), r40: bk.read(bk4829::reg::DEVIATION), r7d: bk.read(bk4829::reg::MIC) };
+    let was = ExtraRegs {
+        r47: bk.read(bk4829::reg::AF_OUT),
+        r2f: bk.read(0x2F),
+        r40: bk.read(bk4829::reg::DEVIATION),
+        r7d: bk.read(bk4829::reg::MIC),
+        r7e: bk.read(0x7E),
+        r4b: bk.read(0x4B),
+    };
     if bypass {
         bk.write(bk4829::reg::AF_OUT, was.r47 | TX_AF_BYPASS);
         bk.write(0x2F, was.r2f & !TX_LIMITER);
+        bk.write(0x7E, was.r7e & !0x0038);
+        bk.write(0x4B, was.r4b | 0x0020);
     }
     if mic_steps > 0 {
         let g = ((was.r7d & 0x3F) + mic_steps as u16).min(0x3F);
@@ -803,6 +814,8 @@ pub fn tx_test_extra_restore<B: Bus>(bk: &mut Bk4829<B>, r: &ExtraRegs) {
     bk.write(0x2F, r.r2f);
     bk.write(bk4829::reg::DEVIATION, r.r40);
     bk.write(bk4829::reg::MIC, r.r7d);
+    bk.write(0x7E, r.r7e);
+    bk.write(0x4B, r.r4b);
 }
 
 /// The data key-up's limiter bypass (M17-1, DMR-1): after [`tx_test_filters`] and before the signal, turn the

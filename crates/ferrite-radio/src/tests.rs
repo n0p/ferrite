@@ -790,21 +790,24 @@ fn tx_test_extra_and_restore() {
         let bus = b.release();
         let n = bus.writes.len();
         let (r47, r40, r7d) = (bus.last(reg::AF_OUT).unwrap(), bus.last(reg::DEVIATION).unwrap(), bus.last(reg::MIC).unwrap());
+        let (r7e, r4b) = (bus.last(0x7E).unwrap_or(0), bus.last(0x4B).unwrap_or(0));
         assert_eq!((r47, r40 & 0x0FFF, r7d & 0x7F), (0x6142, 0x50A, 0x74));
         let mut b = Bk4829::new(bus);
         let was = chip::tx_test_extra(&mut b, bypass, eq.mic_steps(), (eq != Eq::Off).then(|| eq.deviation()));
-        assert_eq!(was, chip::ExtraRegs { r47, r2f: 0x9890, r40, r7d });
+        assert_eq!(was, chip::ExtraRegs { r47, r2f: 0x9890, r40, r7d, r7e, r4b });
         let bus = b.release();
         assert_eq!(bus.last(reg::AF_OUT), Some(if bypass { 0x6143 } else { 0x6142 }));
         assert_eq!(bus.last(0x2F), Some(if bypass { 0x9810 } else { 0x9890 }));
+        assert_eq!(bus.last(0x7E).unwrap_or(r7e), if bypass { r7e & !0x38 } else { r7e });
+        assert_eq!(bus.last(0x4B).unwrap_or(r4b), if bypass { r4b | 0x20 } else { r4b });
         let mic = match eq { Eq::Off => 0x34, Eq::Eq | Eq::Eq8 => 0x3F };
         assert_eq!(bus.last(reg::MIC), Some((r7d & !0x3F) | mic), "{eq:?}");
         assert_eq!(bus.last(reg::DEVIATION), Some((r40 & 0xF000) | if eq == Eq::Eq8 { 0x57A } else { 0x50A }));
-        assert!(bus.writes[n..].iter().all(|w| [reg::AF_OUT, 0x2F, reg::MIC, reg::DEVIATION].contains(&w.0)), "{:?}", &bus.writes[n..]);
+        assert!(bus.writes[n..].iter().all(|w| [reg::AF_OUT, 0x2F, reg::MIC, reg::DEVIATION, 0x7E, 0x4B].contains(&w.0)), "{:?}", &bus.writes[n..]);
         let mut b = Bk4829::new(bus);
         chip::tx_test_extra_restore(&mut b, &was);
         let bus = b.release();
-        assert_eq!([bus.last(reg::AF_OUT), bus.last(0x2F), bus.last(reg::DEVIATION), bus.last(reg::MIC)], [Some(r47), Some(0x9890), Some(r40), Some(r7d)]);
+        assert_eq!([bus.last(reg::AF_OUT), bus.last(0x2F), bus.last(reg::DEVIATION), bus.last(reg::MIC), bus.last(0x7E), bus.last(0x4B)], [Some(r47), Some(0x9890), Some(r40), Some(r7d), Some(r7e), Some(r4b)]);
     }
 }
 
