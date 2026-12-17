@@ -1222,7 +1222,7 @@ fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::DigiGen, prev: &mut 
     for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
         let s = if more { g.next_sample() } else { None };
         more &= s.is_some();
-        let x = ((s.unwrap_or(0) as i32 * 160) >> 10) as i16;
+        let x = ((s.unwrap_or(0) as i32 * 640) >> 10) as i16;
         let diff = x as i32 - (((*prev as i32) * 32055) >> 15);
         *prev = x;
         let y = (diff * 8).clamp(-32767, 32767) as i16;

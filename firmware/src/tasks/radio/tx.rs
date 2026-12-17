@@ -422,10 +422,13 @@ impl Radio {
             if let Some(cn) = self.tx.chip.filter(|&cn| self.has(cn)) {
                 // The DMR 4FSK voice set-up that gets the eye open (B210): AF bypass and limiter off (as a data
                 // key-up), the BK4819 app-note DMR bypass (REG_7E<5:3> = 000, REG_4B<5> = 1, in tx_test_extra),
-                // mic gain 0x3F and REG_40 deviation 0x07F9 instead of the equaliser's 0x50A; paired with the
-                // DSP's 2-tap inverse (scale 160/1024) this took the LC header from FEC failures to `err=1`.
+                // mic gain 0x3F and REG_40 deviation 0x05F9 (scale 640/1024 pairs with it): the 4FSK levels stay
+                // nominal and the eye opens (B210: EVM 331 Hz, eyes 7/8/10 %, MER 15.7 dB, ratio 3.09).
+                // TERM-42.2's 25 kHz data word for REG_43 (DATA_25K): the stock voice word (Wide 0x3028) cuts
+                // the 4FSK above ~3 kHz and gives it memory.
                 let eq = ferrite_core::txeq::Eq::Eq;
-                let r = radio_chip::tx_test_extra(&mut self.chip(cn), true, eq.mic_steps(), Some(0x07F9));
+                self.chip(cn).write(bk4829::reg::RF_FILTER, bk4829::DATA_25K);
+                let r = radio_chip::tx_test_extra(&mut self.chip(cn), true, eq.mic_steps(), Some(0x05F9));
                 self.tx.test_extra = Some((cn, r));
             }
             // The idle BK4829 microphone codec on its line (PB8 stays high as the
