@@ -415,15 +415,19 @@ impl Radio {
             let mut voice_open = false;
             let s = self.active;
             if (s as usize) < SLOTS && self.slots[s as usize].digital {
+                // M17-1 sensitivity: the active digital slot's voice playback is gated by the decoder's own frame
+                // check (PCM route), not by stock's analog squelch, so it plays below the NFM sensitivity point.
+                let unmuted = self.user_mute & 1 << s == 0 && self.user_off & 1 << s == 0;
                 for n in 0..2u8 {
                     if self.tuned[n as usize].is_some_and(|(ts, _)| ts == s) {
-                        let open = if self.monitor & 1 << s != 0 {
-                            true
-                        } else if listening == Some(n) {
-                            sq[n as usize]
-                        } else {
-                            self.kept() & 1 << s != 0 && self.chip(n).status().squelch_open
-                        };
+                        let open = unmuted
+                            && (self.slots[s as usize].digital
+                                || self.monitor & 1 << s != 0
+                                || (if listening == Some(n) {
+                                    sq[n as usize]
+                                } else {
+                                    self.kept() & 1 << s != 0 && self.chip(n).status().squelch_open
+                                }));
                         voice_open |= open;
                     }
                 }
@@ -537,6 +541,18 @@ impl Radio {
             si_on: self.si.mode().is_some(),
         };
         let ferrite_core::audioout::Out { audio_chip, decode_chip } = ferrite_core::audioout::home(&home);
+        // M17-1 sensitivity: a digital slot feeds its 4FSK decoder even when stock's analog squelch has not opened
+        // (the M17 decoder's own frame check is the gate), so weak signals reach it below NFM's squelch threshold.
+        // The speaker stays off until a voice frame is decoded ([`voice_start`]).
+        let decode_chip = decode_chip.or_else(|| {
+            let s = self.active;
+            let eligible = (s as usize) < SLOTS
+                && self.slots[s as usize].digital
+                && self.si.mode().is_none()
+                && self.user_mute & 1 << s == 0
+                && self.user_off & 1 << s == 0;
+            eligible.then(|| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(ts, _)| ts == s))).flatten()
+        });
         // M17-1, DMR-1: a 4FSK decoder has the slot: the chip feeding ADC1 takes the BK4829's data route (9) and
         // its data registers, the others the voice route as before.
         let data_rx = crate::tasks::dsp::DATA_RX.load(core::sync::atomic::Ordering::Relaxed);

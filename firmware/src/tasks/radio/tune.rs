@@ -194,7 +194,11 @@ impl Radio {
         if on {
             self.chip(n).write(bk4829::reg::AF_FILTERS, DATA_AF_OFF);
             self.chip(n).write(bk4829::reg::RF_FILTER, bk4829::DATA_25K);
+            // M17-1 sensitivity: the receive AF noise gate and AFC are stock's voice helpers; the 4FSK data route
+            // wants them off as the APRS data route does (weak-signal baseband must not be gated or pulled).
+            radio_chip::rx_data(&mut self.chip(n), true);
         } else if let Some(s) = self.rx_set[n as usize].filter(|s| !s.am) {
+            radio_chip::rx_data(&mut self.chip(n), false);
             let af = radio_chip::rx_af(&s).unwrap_or(0);
             self.chip(n).write(bk4829::reg::AF_FILTERS, af);
             self.chip(n).bandwidth(if s.narrow { bk4829::Bandwidth::Narrow } else { bk4829::Bandwidth::Wide });

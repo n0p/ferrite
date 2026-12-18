@@ -654,18 +654,24 @@ impl M17Layer {
                     self.chunk(&lich, &mut f);
                     // Voice branch: the 16-byte payload of a voice (or voice+data) stream frame, after the LICH
                     // had its chance to complete a late listener's LSF (that is where data_type comes from).
-                    #[cfg(any(feature = "voice", test))]
-                    {
-                        if f.stream
-                            && !f.encrypted
-                            && matches!(f.data_type, um17::lsf::DATA_TYPE_VOICE | um17::lsf::DATA_TYPE_VOICE_DATA)
+                    // A stream frame before any LSF (ours or rebuilt from 6 LICH chunks) is a random Golay hit
+                    // from noise: hand nothing over until the LSF is known.
+                    if !self.have_lsf {
+                        false
+                    } else {
+                        #[cfg(any(feature = "voice", test))]
                         {
-                            f.voice = Some(s.payload);
+                            if f.stream
+                                && !f.encrypted
+                                && matches!(f.data_type, um17::lsf::DATA_TYPE_VOICE | um17::lsf::DATA_TYPE_VOICE_DATA)
+                            {
+                                f.voice = Some(s.payload);
+                            }
                         }
+                        self.frames += 1;
+                        found(Found::M17(&f));
+                        true
                     }
-                    self.frames += 1;
-                    found(Found::M17(&f));
-                    true
                 }
                 _ => false,
             },
@@ -691,11 +697,16 @@ impl M17Layer {
                 }
                 None => false,
             },
-            // A bit error rate test: its sync is all this receiver reads of it.
+            // A bit error rate test: its sync is all this receiver reads of it. Like a stream frame before any
+            // LSF, a BERT sync with no LSF is a random hit from noise (the confidence is high on loud noise too).
             um17::Sync::Bert => {
-                self.frames += 1;
-                found(Found::M17(&f));
-                true
+                if !self.have_lsf {
+                    false
+                } else {
+                    self.frames += 1;
+                    found(Found::M17(&f));
+                    true
+                }
             }
         };
         if inverted {
