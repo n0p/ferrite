@@ -34,7 +34,7 @@ case "$1" in
     "") ;;
     bringup) name=ferrite-bringup build="fw-bringup" ;;
     tx) name=ferrite-tx build="fw --features tx" ;;
-    txvoice) name=ferrite-txvoice build="fw --features tx,voice" ;; # private experimental: M17 voice, Codec2 (LGPL), do not distribute
+    txvoice) name=ferrite-txvoice build="fw --features tx,voice,m17-only" ;; # private experimental: M17 voice, Codec2 (LGPL), do not distribute
     tx-bench) name=ferrite-txbench build="fw --features tx-bench" ;; # tx + bench, Dry TX on at power-on
     reader) name=ferrite-reader build="fw-reader" elf=ferrite-reader ;;
     restorer) name=ferrite-restorer build="fw-restorer" elf=ferrite-restorer ;; # Back to stock without Ferrite (BACKUP-13)

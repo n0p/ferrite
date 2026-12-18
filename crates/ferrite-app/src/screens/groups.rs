@@ -386,9 +386,14 @@ pub(crate) const SUBS: [((u8, u8), Items); 24] = [
         ; cable_log!()
     )),
     // Digital voice (MENU 0 3 9): the two modes' cards and their options (chapter 28b).
+    #[cfg(not(feature = "m17-only"))]
     ((3, 9), items!(
         "M17||", txtc!("Frames and short messages on M17."),
         "DMR||", txtc!("Tier II bursts, talkgroups and short messages."),
+    )),
+    #[cfg(feature = "m17-only")]
+    ((3, 9), items!(
+        "M17||", txtc!("Frames and short messages on M17."),
     )),
 ];
 

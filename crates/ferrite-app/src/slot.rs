@@ -100,7 +100,10 @@ pub const MODES: [&str; 10] = ["FM", "NFM", "AM", "USB", "LSB", "CW", "WFM", "NA
 /// Channels and home VFOs use FM, NFM, AM, NAM, WFM, DMR and M17 (CHAN-23, VFO-4, BCR-33); USB, LSB and CW are
 /// HF mode's. DMR and M17 join the slot modes so the channel editor, the VFO and the terminal (`slot`, `ch`) can
 /// pick them and validation accepts their bytes; [`PRESET_MODES`] stays the four analog preset modes.
+#[cfg(not(feature = "m17-only"))]
 pub const SLOT_MODES: usize = 7;
+#[cfg(feature = "m17-only")]
+pub const SLOT_MODES: usize = 6;
 /// BCR-33 (decision 353, as nicFW's tuner channels): wide FM on the SI4732, a broadcast slot anywhere 64-108 MHz.
 pub const WFM: u8 = 6;
 /// Narrow AM (VFO-4.2, decision 447): AM through the narrow receive filter (REG_43 0x4008, as NFM), for 8.33 kHz
@@ -112,7 +115,10 @@ pub const DMR: u8 = 8;
 pub const M17: u8 = 9;
 /// The slot modes in the order the knob steps through them (their stored numbers: WFM after HF's three, NAM, then
 /// DMR and M17).
+#[cfg(not(feature = "m17-only"))]
 pub const SLOT_MODE_IDS: [u8; SLOT_MODES] = [0, 1, 2, NAM, WFM, DMR, M17];
+#[cfg(feature = "m17-only")]
+pub const SLOT_MODE_IDS: [u8; SLOT_MODES] = [0, 1, 2, NAM, WFM, M17];
 
 /// A range preset's modes, in the order the editor steps them (CHAN-23).
 pub const PRESET_MODES: [u8; 4] = [0, 1, 2, NAM];
@@ -130,14 +136,14 @@ pub fn mode_am(m: u8) -> bool {
 /// A digital receive mode (DMR or M17): the BK4829's data route (route 9, filters off, DATA_25K) and its 4FSK
 /// decoder, and no digital voice to transmit (TX-20).
 pub fn mode_digital(m: u8) -> bool {
-    m == DMR || m == M17
+    m == M17 || (cfg!(not(feature = "m17-only")) && m == DMR)
 }
 
 /// The 4FSK decoder a mode listens with, if it is a digital one.
 pub fn mode_decoder(m: u8) -> Option<ferrite_core::msg::DecoderKind> {
     use ferrite_core::msg::DecoderKind;
     match m {
-        DMR => Some(DecoderKind::Dmr),
+        DMR if cfg!(not(feature = "m17-only")) => Some(DecoderKind::Dmr),
         M17 => Some(DecoderKind::M17),
         _ => None,
     }

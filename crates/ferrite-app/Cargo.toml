@@ -23,6 +23,8 @@ line-cmds = []
 # Private experimental voice branch: shrinks RAM-only non-voice buffers and queues
 # so the Codec 2 state fits with the stack budgets (firmware/Cargo.toml `voice`).
 voice = ["ferrite-core/voice"]
+# TEMP: M17-only build (DMR hidden in menus, mode list and decoder slot).
+m17-only = []
 
 [dependencies]
 ufmt.workspace = true

@@ -61,6 +61,8 @@ clock-240 = []
 # 2450 share one BSS arena (Codec 2's 11,176 B).  Not enabled by default or by
 # tx/tx-bench.
 voice = ["dep:ucodec2", "dep:umbelib", "dep:uambe", "ferrite-core/voice", "ferrite-app/voice", "ferrite-store/voice"]
+# TEMP: M17-only build: hide DMR from the menus, the mode list and the decoder slot.
+m17-only = ["ferrite-app/m17-only"]
 
 [dependencies]
 ferrite-core.workspace = true
