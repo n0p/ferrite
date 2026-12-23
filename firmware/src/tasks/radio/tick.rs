@@ -572,7 +572,10 @@ impl Radio {
                 self.data_af(n, heard && data_rx);
             }
         }
-        self.bcast_audio(now, audio_chip.is_some());
+        // Digital decode (M17/DMR): the BK4829 data route is the FM-discriminator baseband, which is not
+        // speech; keep the speaker off while the decoder owns that chip (voice playback turns it on through
+        // `voice::route_hw` when a frame actually yields PCM). Do not silence the other chip's analog audio.
+        self.bcast_audio(now, audio_chip.is_some() && audio_chip != decode_chip);
         crate::restart::mark_radio(ferrite_core::hangmark::radio::APPLY);
         // 6. The snapshot.
         let [a, b] = self.aprs_sq.map(|q| q.counts);

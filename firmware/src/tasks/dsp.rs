@@ -1219,10 +1219,14 @@ fn voice_tx_fill(half: usize, g: &mut ferrite_core::digitx::DigiGen, prev: &mut 
         _ => {}
     }
     let mut more = true;
+    // M17's eye measured on the B210 (23 dic): outer levels +-3326 Hz with the DMR scale 640/1024,
+    // 1.39x the nominal +-2400 Hz; 640*2400/3326 = 462 brings the deviation to the M17 spec while
+    // leaving the DMR scale and its calibrated eye untouched.
+    let scale = if matches!(g, ferrite_core::digitx::DigiGen::M17Voice(_)) { 462 } else { 640 };
     for d in &audio::DAC_BUF[half * BLOCK_DAC..(half + 1) * BLOCK_DAC] {
         let s = if more { g.next_sample() } else { None };
         more &= s.is_some();
-        let x = ((s.unwrap_or(0) as i32 * 640) >> 10) as i16;
+        let x = ((s.unwrap_or(0) as i32 * scale) >> 10) as i16;
         let diff = x as i32 - (((*prev as i32) * 32055) >> 15);
         *prev = x;
         let y = (diff * 8).clamp(-32767, 32767) as i16;
