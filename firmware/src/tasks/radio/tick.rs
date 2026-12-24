@@ -202,7 +202,11 @@ impl Radio {
         // The chips to listen with first, those to sleep after: a sleep's settle never holds up the other chip.
         for listen in [true, false] {
             for n in 0..2u8 {
-                let want = t.out.chip[n as usize].filter(|_| awake[n as usize]).map(|s| (s, self.slots[s as usize].rx_freq()));
+                let want = t.out.chip[n as usize].filter(|_| awake[n as usize]).map(|s| {
+                    let f = self.slots[s as usize].rx_freq();
+                    // M17-1: the active slot's M17 decoder takes the BK4829's mixer output at 8 kHz low IF.
+                    (s, if self.m17_low_if(s) { f.saturating_sub(super::tune::M17_LOW_IF) } else { f })
+                });
                 if want.is_some() != listen {
                     continue;
                 }
@@ -553,11 +557,14 @@ impl Radio {
                 && self.user_off & 1 << s == 0;
             eligible.then(|| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(ts, _)| ts == s))).flatten()
         });
-        // M17-1, DMR-1: a 4FSK decoder has the slot: the chip feeding ADC1 takes the BK4829's data route (9) and
-        // its data registers, the others the voice route as before.
+        // M17-1, DMR-1: a 4FSK decoder has the slot: the chip feeding ADC1 takes the BK4829's data route, the
+        // others the voice route as before. M17 takes route 4 (the mixer output ahead of the demodulator) at
+        // the low-IF tune; DMR keeps route 9. `if_ready` tells the DSP task the chip really is on route 4/low IF.
         let data_rx = crate::tasks::dsp::DATA_RX.load(core::sync::atomic::Ordering::Relaxed);
+        let m17_want = crate::tasks::dsp::M17_IF_WANT.load(core::sync::atomic::Ordering::Relaxed);
+        let mut if_ready = false;
         for n in 0..2u8 {
-            if self.tuned[n as usize].is_some() {
+            if let Some((s, f)) = self.tuned[n as usize] {
                 // TERM-42.1: a bench `bk rxaf` route (its top nibble) in place of the normal one
                 #[cfg(feature = "bench")]
                 let normal = match self.rxaf.map(|b| (b >> 12) as u8) {
@@ -567,10 +574,33 @@ impl Radio {
                 #[cfg(not(feature = "bench"))]
                 let normal = AfOut::Normal;
                 let heard = Some(n) == decode_chip;
-                let route = if heard && data_rx { AfOut::Raw(super::tune::DATA_AF_ROUTE) } else { normal };
+                let if_chip = heard && m17_want && self.low_if_tuned(s, f);
+                let route = if if_chip {
+                    AfOut::Raw(super::tune::M17_AF_ROUTE)
+                } else if heard && data_rx {
+                    AfOut::Raw(super::tune::DATA_AF_ROUTE)
+                } else {
+                    normal
+                };
                 self.chip(n).af_out(if heard { route } else { AfOut::Mute });
-                self.data_af(n, heard && data_rx);
+                // The route-9 data set-up (filters off, noise gate off, DATA_25K) is not the IF route's:
+                // OpenRTX's working low-IF RX leaves REG_2B/REG_28 at the receiver's voice set-up and only
+                // forces REG_73<4> AFC off + REG_48 AF DAC 2, with the stock 25 kHz channel filter.
+                self.data_af(n, heard && data_rx && !if_chip);
+                if if_chip {
+                    let afc = self.chip(n).read(0x73);
+                    self.chip(n).write(0x73, afc | 0x0010);
+                    self.chip(n).af_gain(43, 2);
+                    self.chip(n).bandwidth(bk4829::Bandwidth::Wide);
+                    if_ready = true;
+                } else if heard && data_rx {
+                    self.chip(n).af_gain_rx();
+                }
             }
+        }
+        let was_ready = crate::tasks::dsp::M17_IF_READY.swap(if_ready, core::sync::atomic::Ordering::Relaxed);
+        if if_ready && !was_ready {
+            crate::tasks::dsp::M17_IF_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // Digital decode (M17/DMR): the BK4829 data route is the FM-discriminator baseband, which is not
         // speech; keep the speaker off while the decoder owns that chip (voice playback turns it on through
@@ -635,6 +665,8 @@ impl Radio {
         if self.voice_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::VoiceSquelch(false)).is_ok() {
             self.voice_open_sent = false;
         }
+        // An exclusive mode has the chips, not the home receiver: the DSP task's M17 IF path stands down.
+        crate::tasks::dsp::M17_IF_READY.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The tone hint's step for the slot on the listening chip (TSRCH-12, TSRCH-15): eligible while the watch

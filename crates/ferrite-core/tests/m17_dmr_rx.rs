@@ -5,6 +5,7 @@
 //! slot's `Decoder` takes them as ADC1's decimated audio delivers them.
 
 use ferrite_core::decoders::{Callsign, Claim, Decoder, DmrData, DmrFrame, Found, M17Frame, M17Kind, SmsText};
+use ferrite_core::ifrx::IfDemod;
 use ferrite_core::msg::DecoderKind;
 use u4fsk::{Alpha, DibitMap, Modulator, TxConfig};
 
@@ -339,6 +340,34 @@ fn noise_makes_no_findings_and_never_panics() {
         assert!(m17.is_empty() && dmr.is_empty());
         d.set(Claim::None, DecoderKind::Off);
     }
+}
+
+/// The same M17 transmission as a real 8 kHz IF sampled at 48 kHz (the BK4829 mixer output with its LO 8 kHz
+/// below the signal), through [`IfDemod`]: the discriminator baseband it produces is what the M17 decoder gets.
+#[test]
+fn m17_low_if_demod_decodes() {
+    let baseband = m17_audio();
+    let mut phase = 0.0f64;
+    let mut ifd = IfDemod::new();
+    let mut audio = Vec::with_capacity(baseband.len());
+    for i in 0..baseband.len() * 2 {
+        let pos = i as f64 * 0.5;
+        let k = pos as usize;
+        let frac = pos - k as f64;
+        let b = if k + 1 < baseband.len() { baseband[k] as f64 * (1.0 - frac) + baseband[k + 1] as f64 * frac } else { baseband[k] as f64 };
+        // u4fsk's M17 modulator puts an outer symbol at +-16000; the specification's is +-2400 Hz.
+        let hz = 8_000.0 + b * (2_400.0 / 16_000.0);
+        phase += 2.0 * core::f64::consts::PI * hz / 48_000.0;
+        let adc = (2048.0 + 1000.0 * phase.cos()).round().clamp(0.0, 4095.0) as u16;
+        ifd.push(adc, |x| audio.push(x));
+    }
+    let (m17, dmr) = run(Decoder::m17(), &audio);
+    assert!(dmr.is_empty());
+    let lsf = m17.iter().find(|f| f.kind == M17Kind::Lsf).unwrap_or_else(|| panic!("no LSF via IF: {m17:?}"));
+    assert_eq!((lsf.src.as_str(), lsf.dst.as_str()), ("AB1CD", "M17-M17 C"));
+    assert_eq!(lsf.sms.as_str(), Some("Hola M17"));
+    let packet = m17.iter().find(|f| f.kind == M17Kind::Packet).unwrap_or_else(|| panic!("no packet via IF: {m17:?}"));
+    assert_eq!(packet.sms.as_str(), Some("Hola desde Ferrite"));
 }
 
 /// As [`run`], on a slot the caller keeps (the counts a mode keeps are readable).

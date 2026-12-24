@@ -355,7 +355,7 @@ SECTIONS
 /* Nov 25, 2026 (Alex, decision 460): raised to 212 KB. ACARS's receiver (ACARS-11: the per-sample MSK demodulator
  * in the DSP task and the ACARS mode in the Radio task's tick) took tx-bench to 182.6 KB, past 180; the zero-wait
  * room is 244 KB, so 212 leaves room for the next features and still trips well before it runs out. */
-__fast_budget = 212K;
+__fast_budget = 224K;
 ASSERT(__efast_ui - ORIGIN(FLASH) <= __fast_budget, "fast flash over its budget (__fast_budget in memory.x): move code to the slow part or raise the budget");
 
 /* The fast part (code and the other constants) must end inside the zero-wait region (0x08000000 + 256 KB). */

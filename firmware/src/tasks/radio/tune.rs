@@ -10,10 +10,22 @@ const SCAN_WAKE_OFF: bool = true;
 /// everywhere. The supplies go off once the broadcast stops ([`Radio::ldo_release`]).
 const BCAST_LDO_ON: bool = true;
 
-/// M17-1, DMR-1: the BK4829's AF route for the 4FSK data decoders: REG_47's field 9, the route the audio study
-/// measured for them (0 dB to 3.15 kHz and -1.1 dB at 4 kHz, with [`bk4829::DATA_25K`] in REG_43). Route 4 and the
-/// baseband's 8 kHz offset are the bench's to compare: only route 9 has a measurement behind it.
+/// M17-1, DMR-1: the BK4829's AF route for the 4FSK data decoders, REG_47's field. Route 9 (the AF
+/// discriminator baseband, measured 0 dB to 3.15 kHz and -1.1 dB at 4 kHz with [`bk4829::DATA_25K`] in REG_43)
+/// is DMR's. M17 uses the mixer output ahead of the demodulator ([`M17_AF_ROUTE`]) at an 8 kHz low IF
+/// ([`M17_LOW_IF`]): the chip's own discriminator/voice path is too rolled off for M17's 4FSK (route 9 gave
+/// about 0.7-0.84 correlation on air, short of the decoder's ~0.9), so the DSP task does the quadrature mix and
+/// phase-step demodulation itself ([`ferrite_core::ifrx::IfDemod`]).
 pub(super) const DATA_AF_ROUTE: u8 = 9;
+
+/// M17-1: REG_47 bits 11:8 = 4, the BK4829 mixer output ahead of the demodulator (the raw IF at the audio net,
+/// not the demodulated audio). See [`M17_LOW_IF`] for the frequency pairing.
+pub(super) const M17_AF_ROUTE: u8 = 4;
+
+/// M17-1: the BK4829's LO is tuned this far below the slot frequency for receive, 8 kHz in 10 Hz units. With
+/// LO = carrier - 8 kHz the mixer output is at +8 kHz (positive carrier deviation moves it above 8 kHz), which
+/// the DSP task's NCO mixes to DC with the same sign; [`ferrite_core::ifrx`] documents the convention.
+pub(super) const M17_LOW_IF: Freq10 = 800;
 
 /// REG_2B for that route: the receive 300 Hz high-pass (bit 10), the 3 kHz low-pass (bit 9) and de-emphasis
 /// (bit 8) all off (1 = off in the register table).
@@ -53,6 +65,24 @@ impl Radio {
             // log entry (decision 519).
             self.live.relay_held = self.live.relay_held.wrapping_add(1);
         }
+    }
+
+    /// M17-1: whether slot `s` is the active M17 slot with the M17 decoder running: its chip tunes
+    /// [`M17_LOW_IF`] below the slot frequency and takes [`M17_AF_ROUTE`]. Any other slot, mode or decoder
+    /// keeps the ordinary receive frequency and route.
+    #[inline]
+    pub(super) fn m17_low_if(&self, s: u8) -> bool {
+        (s as usize) < SLOTS
+            && s == self.active
+            && self.slots[s as usize].m17
+            && crate::tasks::dsp::M17_IF_WANT.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// M17-1: whether chip tuned to `(s, f)` is the low-IF M17 receiver: the slot wants it and the chip really
+    /// holds `rx_freq - M17_LOW_IF` (not a normal tune that has not been moved yet).
+    #[inline]
+    pub(super) fn low_if_tuned(&self, s: u8, f: Freq10) -> bool {
+        self.m17_low_if(s) && f.saturating_add(M17_LOW_IF) == self.slots[s as usize].rx_freq()
     }
 
     /// The receive path for `f`. `ActiveSlot` (tuning or switching the active slot) may move the relay
@@ -257,6 +287,11 @@ impl Radio {
         // M17-1, DMR-1: the tune just wrote REG_2B and REG_43 from the slot's set-up, so what the data decoders'
         // route had there is stale: the next receive tick writes it again ([`Radio::data_af`]).
         self.data_af[n as usize] = None;
+        // M17-1: a low-IF tune moved the chip (a new frequency or offset): let the DSP task restart its IF
+        // demodulator and coupling equaliser on the fresh samples.
+        if self.low_if_tuned(s, f) {
+            crate::tasks::dsp::M17_IF_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         // TERM-42: the bench's receive AF filter override over the FM tune's REG_2B (APRS-55's bits too: it wins).
         #[cfg(feature = "bench")]
         if let Some(bits) = self.rxaf.filter(|_| !slot.am) {

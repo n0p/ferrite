@@ -27,6 +27,7 @@ use embassy_sync::signal::Signal;
 use ferrite_app::aprs_live::FRAME_MAX;
 use ferrite_core::audio::{afsk_tx_at, burst_bits, to_dac, uafsk, Decim, RxEq, TxBits, BLOCK_DAC, BLOCK_IN, BLOCK_OUT, BURST_MAX};
 use ferrite_core::decoders::{Claim, Decoder, Found, Page};
+use ferrite_core::ifrx::IfDemod;
 use ferrite_core::msg::{DecoderKind, DspCmd};
 
 /// An AX.25 frame without its FCS, as the demodulator gives it and the modulator takes it.
@@ -393,6 +394,16 @@ pub static CAPTURE_MAX_MS: AtomicU32 = AtomicU32::new(0);
 /// feeds ADC1 then takes the BK4829's data route instead of the voice one, and its REG_2B/REG_43 the data set-up
 /// (`Radio::data_af`). Set by this task, the slot's owner (DEC-18).
 pub static DATA_RX: AtomicBool = AtomicBool::new(false);
+/// M17-1: the M17 decoder has the slot and wants the BK4829's mixer output (REG_47 route 4) at an 8 kHz low IF.
+/// The Radio task reads this to tune the active M17 slot's chip 8 kHz low; DMR and every other mode leave it
+/// false and keep their route and tuning.
+pub static M17_IF_WANT: AtomicBool = AtomicBool::new(false);
+/// M17-1: the Radio task has the chip on the low-IF tune and route 4 (and the data AF set-up). The DSP task uses
+/// [`IfDemod`] on the ADC halves only while this is true, and resets it whenever [`M17_IF_GEN`] changes.
+pub static M17_IF_READY: AtomicBool = AtomicBool::new(false);
+/// M17-1: bumped by the Radio task on every low-IF tune (a retune, a slot change) and when the IF route comes on,
+/// so the DSP task restarts its filter/discriminator on samples from the new tune.
+pub static M17_IF_GEN: AtomicU32 = AtomicU32::new(0);
 /// M17-1, DMR-1: what the 4FSK decoders last found, to the Radio task (four deep: a burst every 30 ms at the
 /// most, and the Radio task drains them each pass). The findings' types are `Msg`'s, so the logic and the
 /// simulator can use them without an executor.
@@ -642,6 +653,11 @@ pub async fn task() {
     let mut dec = Decim::new();
     // The board-coupling equaliser for the 4FSK decoders (DMR and M17; see `ferrite_core::audio::RxEq`).
     let mut rxeq = RxEq::new();
+    // M17-1: the low-IF front end (route 4), used instead of `dec` while the Radio task confirms the low-IF tune
+    // and route. `if_gen` tracks the Radio task's retune generation, so a new tune restarts the demod and equaliser.
+    let mut ifd = IfDemod::new();
+    let mut if_on = false;
+    let mut if_gen = 0u32;
     let mut capturing = false;
     // What each side asks for, and what runs (DEC-18).
     let (mut aprs, mut running) = (DecoderKind::Off, DecoderKind::Off);
@@ -766,6 +782,8 @@ pub async fn task() {
                 // M17-1, DMR-1: a 4FSK decoder has the slot, so the Radio task's receive tick opens the data route
                 // on the chip feeding ADC1 (`Radio::data_af`), and the next capture takes the wide decimator.
                 DATA_RX.store(claim == Claim::None && running.data(), Relaxed);
+                // M17-1: M17 asks the Radio task for route 4 at an 8 kHz low IF; DMR keeps route 9.
+                M17_IF_WANT.store(claim == Claim::None && running == DecoderKind::M17, Relaxed);
                 // Voice branch: M17 and DMR voice run only while their decoder owns the slot and the active
                 // slot's squelch is open; any other state stops playback and releases the audio route.
                 #[cfg(feature = "voice")]
@@ -783,6 +801,7 @@ pub async fn task() {
                     adc::init();
                     dec = decim(listen, running);
                     rxeq.reset();
+                    if_on = false; // a new capture starts its IF demodulator clean if M17's IF path is up
                     audio::capture_start();
                     if running == DecoderKind::Afsk {
                         CAPTURES.fetch_add(1, Relaxed);
@@ -810,6 +829,7 @@ pub async fn task() {
                 audio::capture_stop();
                 adc::init();
                 rxeq.reset();
+                if_on = false;
                 audio::capture_start();
                 CAPTURE_RESTARTS.fetch_add(1, Relaxed);
             }
@@ -842,22 +862,50 @@ pub async fn task() {
                     audio::capture_stop();
                     clock::for_audio().await;
                     dec = decim(listen, running);
+                    if_on = false;
                     audio::capture_start();
                     continue;
+                }
+                // M17-1: use the low-IF front end only when the M17 decoder owns the slot and the Radio task has
+                // confirmed the low-IF tune and route 4. A route/tune generation change resets both the demod and
+                // the coupling equaliser; any other decoder keeps the original `Decim` path untouched.
+                let if_ready = running == DecoderKind::M17 && crate::tasks::dsp::M17_IF_READY.load(Relaxed);
+                let gen = crate::tasks::dsp::M17_IF_GEN.load(Relaxed);
+                if if_ready != if_on || (if_ready && gen != if_gen) {
+                    ifd.reset();
+                    rxeq.reset();
+                    if if_ready != if_on {
+                        dec = decim(listen, running);
+                    }
+                    if_on = if_ready;
+                    if_gen = gen;
                 }
                 let base = half as usize * BLOCK_IN;
                 let mut out = [0i16; BLOCK_OUT];
                 let mut n = 0;
                 let mut clips = 0;
-                for s in &audio::ADC_BUF[base..base + BLOCK_IN] {
-                    let s = s.load(Relaxed);
-                    clips += ferrite_core::rxlevel::at_rail(s) as u32; // TERM-32.1
-                    dec.push(s, |x| {
-                        if n < BLOCK_OUT {
-                            out[n] = x;
-                            n += 1;
-                        }
-                    });
+                if if_on {
+                    for s in &audio::ADC_BUF[base..base + BLOCK_IN] {
+                        let s = s.load(Relaxed);
+                        clips += ferrite_core::rxlevel::at_rail(s) as u32; // TERM-32.1
+                        ifd.push(s, |x| {
+                            if n < BLOCK_OUT {
+                                out[n] = x;
+                                n += 1;
+                            }
+                        });
+                    }
+                } else {
+                    for s in &audio::ADC_BUF[base..base + BLOCK_IN] {
+                        let s = s.load(Relaxed);
+                        clips += ferrite_core::rxlevel::at_rail(s) as u32; // TERM-32.1
+                        dec.push(s, |x| {
+                            if n < BLOCK_OUT {
+                                out[n] = x;
+                                n += 1;
+                            }
+                        });
+                    }
                 }
                 #[cfg(feature = "bench")]
                 if let Some(m) = &mut meter {
@@ -903,7 +951,10 @@ pub async fn task() {
                     Stream::Raw(r) => r.chunk(&out[..n]),
                 }
                 // The 4FSK decoders take the board-coupling-equalised samples (the PC streams stay as heard).
-                if running.data() {
+                // The M17 low-IF path carries the signal at 8 kHz before the software mixer, well above the
+                // board coupling's ~450/300 Hz high-pass: the IF is flat there, and running the coupling
+                // equaliser on the software-demodulated baseband would boost its lows by ~30 dB and destroy it.
+                if running.data() && !if_on {
                     rxeq.apply(&mut out[..n]);
                 }
                 feed(&mut slot, &out[..n], lvl.0.max(lvl.1), &mut heard, &mut since_cap);
@@ -926,6 +977,7 @@ pub async fn task() {
                 if capturing {
                     clock::for_audio().await;
                     dec = decim(listen, running);
+                    if_on = false;
                     audio::capture_start();
                 }
             }
@@ -943,6 +995,7 @@ pub async fn task() {
                     clock::for_audio().await;
                     adc::init();
                     dec = decim(listen, running);
+                    if_on = false;
                     audio::capture_start();
                 }
                 SSTV_DONE.signal(whole);
@@ -969,6 +1022,7 @@ pub async fn task() {
                         adc::init();
                     }
                     dec = decim(listen, running);
+                    if_on = false;
                     audio::capture_start();
                 }
                 capturing = want;
@@ -996,6 +1050,7 @@ pub async fn task() {
                     clock::for_audio().await;
                     adc::init();
                     dec = decim(listen, running);
+                    if_on = false;
                     audio::capture_start();
                 }
                 DIGI_DONE.signal(done);

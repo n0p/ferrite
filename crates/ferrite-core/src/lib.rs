@@ -18,6 +18,7 @@ pub mod hangmark;
 pub mod inplace;
 pub mod audio;
 pub mod audioout;
+pub mod ifrx;
 pub mod battery;
 pub mod flashstats;
 pub mod chipid;
