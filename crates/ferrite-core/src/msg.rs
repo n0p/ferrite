@@ -628,7 +628,7 @@ pub struct DmrLive {
 /// [`DmrLive::kind`]'s names.
 pub const DMR_KINDS: [&str; 4] = ["CSBK", "SMS", "voice", "data"];
 
-/// How many short messages the ring keeps (spec §2: "la lista de 8").
+/// How many short messages the ring keeps (spec §2: "the list of 8").
 pub const SMS_RING: usize = 8;
 /// The bytes of text an entry keeps: an M17 packet's message can be longer, and is kept cut ([`SmsEntry`]'s
 /// [`SmsEntry::CUT`]).
